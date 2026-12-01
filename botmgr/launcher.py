@@ -137,7 +137,7 @@ class LaunchConfig:
     rlimit_nproc: int | None = None
     # Spawn-time only flags (never persisted with secrets): the helper
     # decrypts this bot's systemd-creds credential itself, and/or writes
-    # the merged env to data/.env for dotenv-style bots (PLAN 3.3 / 2.8).
+    # the merged env to current/.env for dotenv-style bots (PLAN 3.3 / 2.8).
     use_credential: bool = False
     dotenv_mode: bool = False
     # systemd mode: the bot runs under its own unit (LoadCredentialEncrypted

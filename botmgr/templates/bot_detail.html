@@ -621,6 +621,21 @@ async function loadFiles() {
       actCell.appendChild(dl);
     }
     if (writableZone() && entry.kind !== 'symlink') {
+      const ren = document.createElement('button');
+      ren.className = 'secondary'; ren.textContent = window.t('bot.rename');
+      ren.onclick = async () => {
+        const name = prompt(window.t('bot.rename_name'), entry.name);
+        if (!name || name === entry.name) return;
+        const from = (filePath ? filePath + '/' : '') + entry.name;
+        const to = (filePath ? filePath + '/' : '') + name;
+        await apiFetch('/api/bots/' + botId + '/files/rename', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ zone, path: from, to }),
+        });
+        loadFiles();
+      };
+      actCell.appendChild(ren);
+      actCell.appendChild(document.createTextNode(' '));
       const del = document.createElement('button');
       del.className = 'danger'; del.textContent = window.t('bot.delete');
       del.onclick = async () => {

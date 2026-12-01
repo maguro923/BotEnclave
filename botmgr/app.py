@@ -759,7 +759,7 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, str]:
-        """Run one file from data/ in the bot's operator shell (for
+        """Run one file from current/ in the bot's operator shell (for
         install scripts). The command is typed into the shell session;
         its output is watched there, in the console's shell view."""
         bot = stored.bot_id
@@ -951,7 +951,7 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, object]:
-        """Upload individual files or a whole folder into data/.
+        """Upload individual files or a whole folder into current/.
 
         Unlike the zip deploy (an immutable release), these files land
         in the bot's working directory, where install scripts and
