@@ -419,8 +419,14 @@ def _make_removable(target: Path) -> None:
         with contextlib.suppress(OSError):
             os.chmod(dirpath, 0o700)
         for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                # Never chmod through a link: a venv's bin/python
+                # points at the system interpreter, and loosening the
+                # tree for deletion must not touch anything outside it.
+                continue
             with contextlib.suppress(OSError):
-                os.chmod(Path(dirpath) / name, 0o600)
+                os.chmod(path, 0o600)
 
 
 class SystemExecutor:

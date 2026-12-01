@@ -481,6 +481,34 @@ def test_system_executor_swap_current(tmp_path: Path) -> None:
     assert (current / "new.py").exists()
 
 
+def test_system_executor_swap_never_chmods_through_symlinks(
+    tmp_path: Path,
+) -> None:
+    # Regression: the outgoing tree holds a venv whose interpreter is
+    # a symlink to a file outside the tree. Deleting the outgoing tree
+    # prepares it with a chmod pass; that pass must not follow the
+    # link (on the production host it chmodded the system Python to
+    # 0600, breaking every later start).
+    from botmgr.helperd import SystemExecutor
+
+    outside = tmp_path / "system-python"
+    outside.write_text("binary", encoding="utf-8")
+    outside.chmod(0o755)
+    build_id = "20261127T010203-ab12"
+    bot_dir = tmp_path / "bots" / "alpha"
+    venv_bin = bot_dir / "current" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").symlink_to(outside)
+    (bot_dir / "current" / "old.py").write_text("old", encoding="utf-8")
+    build = bot_dir / "releases" / f".build-{build_id}"
+    build.mkdir(parents=True)
+    (build / "new.py").write_text("new", encoding="utf-8")
+    executor = SystemExecutor(tmp_path)
+    executor.swap_current("alpha", build_id)
+    assert (bot_dir / "current" / "new.py").exists()
+    assert outside.stat().st_mode & 0o777 == 0o755
+
+
 def test_system_executor_archive_current(tmp_path: Path) -> None:
     from botmgr.helperd import SystemExecutor
 
