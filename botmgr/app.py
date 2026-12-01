@@ -708,6 +708,8 @@ def create_app(config: AppConfig) -> FastAPI:
             await run_in_threadpool(supervisor.start, stored.bot_id)
         except BusyError:
             raise HTTPException(status_code=409, detail="operation in progress") from None
+        except InvalidTransition:
+            raise HTTPException(status_code=409, detail="bot cannot be started now") from None
         except NoCommandError:
             raise HTTPException(
                 status_code=400,

@@ -315,6 +315,26 @@ def test_stop_on_attention_and_stopped_bots_returns_state(
     assert resp.json() == {"state": "stopped"}
 
 
+def test_start_on_running_bot_returns_state_and_stopping_is_409(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    resp = admin.post("/api/bots/alpha/start")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"state": "running"}
+    resp = admin.post("/api/bots/alpha/start")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"state": "running"}
+    supervisor = client.app.state.supervisor  # type: ignore[attr-defined]
+    machine = supervisor._entry("alpha").machine
+    machine.request_stop(now=10.0)
+    assert supervisor.state("alpha").value == "stopping"
+    resp = admin.post("/api/bots/alpha/start")
+    assert resp.status_code == 409, resp.text
+
+
 def test_bot_create_validation(env: tuple[TestClient, FakeHelper, Path]) -> None:
     client, _fake, root = env
     admin = setup_admin(client, root)

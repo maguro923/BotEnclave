@@ -4,7 +4,7 @@ import pytest
 
 from botmgr.launcher import LaunchConfig
 from botmgr.procident import ProcessIdentity
-from botmgr.state import BotState, InvalidTransition
+from botmgr.state import BotState
 from botmgr.supervisor import Supervisor, UnknownBotError
 
 CONFIG = LaunchConfig(command=("python", "bot.py"), cwd="/tmp", env={})
@@ -64,11 +64,12 @@ def test_start_runs_bot() -> None:
     assert sup.identity("alpha") is not None
 
 
-def test_double_start_rejected() -> None:
-    sup, _backend, _clock = make_supervisor()
+def test_double_start_is_a_no_op() -> None:
+    sup, backend, _clock = make_supervisor()
     sup.start("alpha")
-    with pytest.raises(InvalidTransition):
-        sup.start("alpha")
+    sup.start("alpha")
+    assert sup.state("alpha") is BotState.RUNNING
+    assert backend.started == ["alpha"]
 
 
 def test_unknown_bot() -> None:

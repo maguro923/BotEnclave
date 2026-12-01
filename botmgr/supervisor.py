@@ -180,6 +180,8 @@ class Supervisor:
         entry = self._entry(bot_id)
         self._locked(entry)
         try:
+            if entry.machine.state in (BotState.STARTING, BotState.RUNNING):
+                return  # already running: starting is already satisfied
             if not self._effective_command(bot_id, entry):
                 raise NoCommandError(bot_id)
             resolution = self._resolve(bot_id)
