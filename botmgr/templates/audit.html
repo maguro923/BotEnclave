@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ t('audit.title') }}</h1>
+<p class="muted">{% if user.is_superuser %}{{ t('audit.note_admin') }}{% else %}{{ t('audit.note_guest') }}{% endif %}
+{{ t('audit.note_tail') }}</p>
+<div class="card">
+<table>
+  <thead><tr><th>{{ t('audit.time') }}</th><th>{{ t('audit.actor') }}</th><th>{{ t('audit.action') }}</th><th>{{ t('audit.target') }}</th><th>{{ t('audit.detail') }}</th></tr></thead>
+  <tbody>
+  {% for e in entries %}
+    <tr>
+      <td>{{ e.time }}</td>
+      <td>{{ e.actor }}</td>
+      <td>{{ e.action }}</td>
+      <td>{{ e.target }}</td>
+      <td>{{ e.detail }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

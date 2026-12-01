@@ -1,0 +1,1187 @@
+{% extends "base.html" %}
+{% block head %}
+<link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
+<script src="/static/vendor/xterm/xterm.js"></script>
+<script src="/static/vendor/xterm/addon-fit.js"></script>
+<link rel="stylesheet" href="/static/vendor/codemirror/codemirror.css">
+<script src="/static/vendor/codemirror/codemirror.js"></script>
+<script src="/static/vendor/codemirror/mode/python.js"></script>
+<script src="/static/vendor/codemirror/mode/yaml.js"></script>
+<script src="/static/vendor/codemirror/mode/javascript.js"></script>
+<script src="/static/vendor/codemirror/mode/xml.js"></script>
+<script src="/static/vendor/codemirror/mode/css.js"></script>
+<script src="/static/vendor/codemirror/mode/htmlmixed.js"></script>
+<script src="/static/vendor/codemirror/mode/markdown.js"></script>
+<script src="/static/vendor/codemirror/mode/shell.js"></script>
+<style>
+  .CodeMirror { border: 1px solid var(--border); border-radius: 8px; height: auto; min-height: 16rem; background: var(--input-bg); color: var(--fg); font-size: 13px; }
+  .CodeMirror-gutters { background: var(--pre-bg); border-right: 1px solid var(--border); }
+  .CodeMirror-linenumber { color: var(--muted); }
+  .CodeMirror-cursor { border-left-color: var(--fg); }
+  .CodeMirror-selected { background: var(--btn-secondary); }
+  .ok-text { color: #35a05f; }
+  .error-text { color: var(--error); }
+</style>
+{% endblock %}
+{% block content %}
+<h1>{{ bot }} <span class="badge {{ state }}" id="state-badge">{{ state }}</span> <span class="badge backoff" id="dotenv-badge" title="{{ t('bot.dotenv_warning') }}" hidden>dotenv</span></h1>
+<p class="meta-line"><span id="meta-uptime">{% if uptime_text %}{{ t('bot.uptime') }} {{ uptime_text }} &middot; {% endif %}</span><span id="meta-release">{% if release_id %}{{ t('bot.release') }} {{ release_id }} &middot; {% endif %}</span>{{ t('bot.disk') }} <span id="meta-disk">{{ disk_text }}</span></p>
+<p>
+  <button id="start-btn">{{ t('bot.start') }}</button>
+  <button class="secondary" id="stop-btn">{{ t('bot.stop') }}</button>
+  <button class="danger" id="delete-btn">{{ t('bot.delete') }}</button>
+  <span id="action-result" class="warn"></span>
+</p>
+
+<div class="tabs">
+  <button type="button" data-tab="deploy" class="active">{{ t('bot.deploy') }}</button>
+  <button type="button" data-tab="console">{{ t('bot.console') }}</button>
+  <button type="button" data-tab="files">{{ t('bot.files') }}</button>
+  <button type="button" data-tab="env">{{ t('bot.env') }}</button>
+</div>
+
+<div data-panel="deploy">
+<div class="card">
+  <h2>{{ t('bot.deploy') }}</h2>
+  <form id="git-form">
+    <input type="text" id="git-url" placeholder="{{ t('bot.git_url') }}" style="width: 55%;">
+    <input type="text" id="git-branch" placeholder="{{ t('bot.branch') }}" style="width: 20%;">
+    <button type="submit">{{ t('bot.deploy_git') }}</button>
+  </form>
+  <form id="zip-form" style="margin-top: .5rem;">
+    <input type="file" id="zip-file" accept=".zip">
+    <button type="submit">{{ t('bot.deploy_zip') }}</button>
+  </form>
+  <form id="tree-form" style="margin-top: .5rem;">
+    <label>{{ t('bot.pick_files') }} <input type="file" id="tree-files" multiple></label>
+    <label>{{ t('bot.pick_folder') }} <input type="file" id="tree-folder" webkitdirectory></label>
+    <button type="submit">{{ t('bot.upload_tree') }}</button>
+    <span class="muted">{{ t('bot.upload_tree_note') }}</span>
+  </form>
+  <p id="deploy-result" class="warn"></p>
+  <table>
+    <thead><tr><th>{{ t('bot.release') }}</th><th>{{ t('bot.source') }}</th><th>{{ t('bot.active_col') }}</th><th></th></tr></thead>
+    <tbody id="release-rows"></tbody>
+  </table>
+  <p><button class="secondary" id="rollback-btn">{{ t('bot.rollback') }}</button></p>
+  <pre class="log" id="deploy-log" style="height: 160px;" hidden></pre>
+</div>
+<div class="card">
+  <h2>{{ t('bot.cmd_title') }}</h2>
+  <p>{{ t('bot.cmd_current') }} <code id="cmd-current"></code> <span id="cmd-kind" class="badge"></span></p>
+  <p>
+    <input type="text" id="cmd-input" style="width: 70%;" spellcheck="false">
+    <button type="button" id="cmd-save">{{ t('bot.cmd_save') }}</button>
+    <button type="button" class="secondary" id="cmd-reset">{{ t('bot.cmd_reset') }}</button>
+    <span id="cmd-result"></span>
+  </p>
+  <p class="muted">{{ t('bot.cmd_expanded') }} <code id="cmd-expanded"></code></p>
+  <p class="muted">{{ t('bot.cmd_note') }}</p>
+</div>
+<div class="card">
+  <h2>{{ t('bot.behavior_title') }}</h2>
+  <p>
+    <label>{{ t('bot.restart_policy') }}
+      <select id="rp-select">
+        <option value="none">{{ t('bot.restart_none') }}</option>
+        <option value="once">{{ t('bot.restart_once') }}</option>
+        <option value="three">{{ t('bot.restart_three') }}</option>
+      </select>
+    </label>
+    <span id="rp-result"></span>
+  </p>
+  <p class="muted">{{ t('bot.restart_note') }}</p>
+  <p>
+    <label><input type="checkbox" id="autostart-toggle"> {{ t('bot.autostart') }}</label>
+    <span id="autostart-result"></span>
+  </p>
+  <p>
+    <label>{{ t('bot.python_version') }}
+      <select id="py-select"></select>
+    </label>
+    <span id="py-result"></span>
+  </p>
+  <p class="muted">{{ t('bot.python_note') }}</p>
+</div>
+</div>
+
+<div data-panel="console" hidden>
+<div class="card">
+  <h2>{{ t('bot.console') }}</h2>
+  <p class="notice">{{ t('bot.console_notice') }}</p>
+  <div id="terminal"></div>
+</div>
+
+<div class="card">
+  <p>
+    <button type="button" id="console-target-main">{{ t('bot.console_main') }}</button>
+    <button type="button" class="secondary" id="console-target-shell">{{ t('bot.console_shell') }}</button>
+    <span class="muted">{{ t('bot.console_shell_note') }}</span>
+  </p>
+  <p>
+    <button type="button" class="secondary" id="run-file-open">{{ t('bot.run_file') }}</button>
+    <span id="run-file-box" hidden>
+      <select id="run-file-select"></select>
+      <button type="button" class="secondary" id="run-file-edit">{{ t('bot.run_file_edit') }}</button>
+      <button type="button" id="run-file-go">{{ t('bot.run_file_go') }}</button>
+      <button type="button" class="secondary" id="run-file-cancel">{{ t('dash.nocmd_cancel') }}</button>
+      <span id="run-file-edit-box" hidden>
+        <label>{{ t('bot.run_file_args') }} <input type="text" id="run-file-args" size="28" placeholder="--no-install" spellcheck="false"></label>
+        <code id="run-file-preview"></code>
+      </span>
+    </span>
+    <span id="run-file-result"></span>
+  </p>
+</div>
+
+<div class="card">
+  <h2>{{ t('bot.log') }} <button type="button" class="secondary" id="log-clear">{{ t('bot.log_clear') }}</button></h2>
+  <pre class="log" id="log"></pre>
+</div>
+</div>
+
+<div data-panel="files" hidden>
+<div class="card">
+  <h2>{{ t('bot.files') }}</h2>
+  <div class="notice">
+    <p><strong>{{ t('bot.edit_session_title') }}</strong></p>
+    <p class="muted">{{ t('bot.edit_session_note') }}</p>
+    <p id="edit-session-status" class="muted"></p>
+    <p>
+      <button class="secondary" id="edit-begin">{{ t('bot.edit_release') }}</button>
+      <button id="edit-commit" hidden>{{ t('bot.edit_commit') }}</button>
+      <button class="secondary" id="edit-discard" hidden>{{ t('bot.edit_discard') }}</button>
+      <span id="edit-result"></span>
+    </p>
+  </div>
+  <p>
+    {{ t('bot.zone') }}
+    <select id="file-zone">
+      <option value="data">{{ t('bot.zone_data') }}</option>
+      <option value="logs">{{ t('bot.zone_logs') }}</option>
+      <option value="releases">{{ t('bot.zone_releases') }}</option>
+      <option value="edit" id="zone-edit-option" hidden>{{ t('bot.zone_edit') }}</option>
+    </select>
+    {{ t('bot.path') }} <span id="file-path"></span>
+    <button class="secondary" id="file-up">{{ t('bot.up') }}</button>
+    <button class="secondary" id="file-newdir">{{ t('bot.new_folder') }}</button>
+    <button class="secondary" id="file-newfile">{{ t('bot.new_file') }}</button>
+  </p>
+  <table>
+    <thead><tr><th>{{ t('bot.name_col') }}</th><th>{{ t('bot.kind') }}</th><th>{{ t('bot.size') }}</th><th>{{ t('bot.modified') }}</th><th></th></tr></thead>
+    <tbody id="file-rows"></tbody>
+  </table>
+  <div id="file-editor" hidden>
+    <p>{{ t('bot.editing') }} <code id="editor-path"></code> <span id="editor-dirty" class="warn" hidden>● {{ t('bot.unsaved') }}</span> <button class="secondary" id="editor-close-top">{{ t('bot.close') }}</button></p>
+    <textarea id="editor-text" rows="14" style="width: 100%;"></textarea>
+    <p>
+      <button id="editor-save">{{ t('bot.save') }}</button>
+      <button class="secondary" id="editor-close">{{ t('bot.close') }}</button>
+      <span id="editor-result"></span>
+    </p>
+  </div>
+</div>
+</div>
+
+<div data-panel="env" hidden>
+<div class="card">
+  <h2>{{ t('bot.env') }}</h2>
+  <p class="muted">{{ t('bot.env_note') }} <strong id="env-backend-label"></strong></p>
+  <p>{{ t('bot.env_keys') }}</p>
+  <div id="env-keys"></div>
+  <form id="env-form">
+    <p><textarea id="env-text" rows="6" style="width: 100%;" placeholder="DISCORD_TOKEN=...&#10;OTHER_KEY=value"></textarea></p>
+    <label>{{ t('bot.backend') }}
+      <select id="env-backend">
+        <option value="systemd-creds">{{ t('bot.backend_systemd') }}</option>
+        <option value="fernet">{{ t('bot.backend_fernet') }}</option>
+      </select>
+    </label>
+    <button type="submit">{{ t('bot.env_save') }}</button>
+    <span id="env-result" class="warn"></span>
+  </form>
+  <p>
+    <label><input type="checkbox" id="dotenv-mode"> {{ t('bot.dotenv_mode') }}</label>
+  </p>
+  <p class="notice" id="dotenv-warning" hidden>{{ t('bot.dotenv_warning') }}</p>
+</div>
+
+<div class="card">
+  <h2>{{ t('bot.packages') }}</h2>
+  <p class="muted">{{ t('bot.packages_note') }}</p>
+  <p>{{ t('bot.extra_packages') }}: <span id="pkg-extras"></span></p>
+  <form id="pkg-form">
+    <input id="pkg-spec" size="36" placeholder="{{ t('bot.package_spec_placeholder') }}">
+    <button type="submit">{{ t('bot.install') }}</button>
+    <span id="pkg-result"></span>
+  </form>
+  <pre id="pkg-output" class="log install-log" hidden></pre>
+  <p><button type="button" class="secondary" id="pkg-clear" hidden>{{ t('bot.close') }}</button></p>
+  <p>{{ t('bot.installed') }}</p>
+  <p id="pkg-installed" class="muted"></p>
+</div>
+
+<div class="card">
+  <h2>{{ t('bot.syspackages') }}</h2>
+  <p class="muted">{{ t('bot.syspackages_note') }}</p>
+  <p>{{ t('bot.syspackage_declared') }}: <span id="syspkg-declared"></span></p>
+  <form id="syspkg-form">
+    <input id="syspkg-spec" size="36" placeholder="{{ t('bot.syspackage_spec_placeholder') }}">
+    <button type="submit">{{ t('bot.install') }}</button>
+    <span id="syspkg-result"></span>
+  </form>
+  <pre id="syspkg-output" class="log install-log" hidden></pre>
+  <p><button type="button" class="secondary" id="syspkg-clear" hidden>{{ t('bot.close') }}</button></p>
+  <p>{{ t('bot.syspackage_installed') }}</p>
+  <p id="syspkg-installed" class="muted"></p>
+</div>
+
+<div class="card">
+  <h2>{{ t('bot.webhook') }}</h2>
+  <p>{{ t('bot.webhook_status') }} <span id="webhook-status"></span></p>
+  <button class="secondary" id="webhook-rotate">{{ t('bot.webhook_rotate') }}</button>
+  <p id="webhook-secret" style="word-break: break-all;"></p>
+  <p class="muted">{{ t('bot.webhook_note').replace('{bot}', bot)|safe }}</p>
+</div>
+</div>
+
+<script>
+const botId = {{ bot|tojson }};
+const $ = (id) => document.getElementById(id);
+const showResult = (el, text) => { el.textContent = text; };
+
+$('start-btn').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/start', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  $('state-badge').textContent = data.state || '?';
+  $('state-badge').className = 'badge ' + (data.state || '');
+  if (data.state === 'secret-pending') {
+    showResult($('action-result'), window.t('bot.secret_pending'));
+  }
+};
+$('stop-btn').onclick = () => apiFetch('/api/bots/' + botId + '/stop', { method: 'POST' });
+$('delete-btn').onclick = async () => {
+  if (!confirm(window.t('bot.delete_confirm').replace('{name}', botId))) return;
+  await apiFetch('/api/bots/' + botId, { method: 'DELETE' });
+  location.href = '/';
+};
+
+// Live state from the overview stream, so the badge follows crashes and
+// restarts after a deploy without a manual reload.
+const stateWs = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/overview');
+stateWs.onmessage = (event) => {
+  for (const entry of JSON.parse(event.data)) {
+    if (entry.id === botId) {
+      $('state-badge').textContent = entry.state;
+      $('state-badge').className = 'badge ' + entry.state;
+    }
+  }
+};
+
+// -- deploy ----------------------------------------------------------------
+async function loadReleases() {
+  const resp = await fetch('/api/bots/' + botId + '/releases');
+  const rows = await resp.json();
+  const tbody = $('release-rows');
+  tbody.textContent = '';
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    const td = (text) => { const c = document.createElement('td'); c.textContent = text; return c; };
+    tr.appendChild(td(r.release_id));
+    tr.appendChild(td(r.source_ref));
+    tr.appendChild(td(r.active ? window.t('bot.yes') : ''));
+    const cell = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = window.t('bot.deploy_log');
+    btn.onclick = async () => {
+      const resp2 = await fetch('/api/bots/' + botId + '/releases/' + r.release_id + '/log');
+      const data = await resp2.json();
+      $('deploy-log').hidden = false;
+      $('deploy-log').textContent = data.log || window.t('bot.empty');
+    };
+    cell.appendChild(btn);
+    tr.appendChild(cell);
+    tbody.appendChild(tr);
+  }
+}
+$('git-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  showResult($('deploy-result'), window.t('bot.deploying'));
+  const resp = await apiFetch('/api/bots/' + botId + '/deploy/git', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: $('git-url').value.trim(), branch: $('git-branch').value.trim() || null }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('deploy-result'), resp.ok ? window.t('bot.deployed').replace('{id}', data.release_id) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  loadReleases();
+});
+$('zip-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const file = $('zip-file').files[0];
+  if (!file) return;
+  showResult($('deploy-result'), window.t('bot.uploading'));
+  const form = new FormData();
+  form.append('file', file);
+  const resp = await apiFetch('/api/bots/' + botId + '/deploy/upload', { method: 'POST', body: form });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('deploy-result'), resp.ok ? window.t('bot.deployed').replace('{id}', data.release_id) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  loadReleases();
+});
+$('tree-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  // Files picked individually keep their names; a folder pick sends
+  // webkitRelativePath values whose first segment (the folder itself)
+  // is stripped, so the folder's contents land in data/ directly.
+  let picked = [...$('tree-files').files];
+  let stripTop = false;
+  if (!picked.length && $('tree-folder').files.length) {
+    picked = [...$('tree-folder').files];
+    stripTop = true;
+  }
+  if (!picked.length) return;
+  const form = new FormData();
+  const paths = [];
+  for (const file of picked) {
+    form.append('files', file);
+    let rel = file.webkitRelativePath || file.name;
+    if (stripTop) rel = rel.split('/').slice(1).join('/') || file.name;
+    paths.push(rel);
+  }
+  form.append('paths', JSON.stringify(paths));
+  showResult($('deploy-result'), window.t('bot.uploading'));
+  const resp = await apiFetch('/api/bots/' + botId + '/files/upload-tree', { method: 'POST', body: form });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('deploy-result'), resp.ok ? window.t('bot.uploaded_tree').replace('{n}', data.files) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  if (resp.ok) refreshUsageSoon();
+});
+$('rollback-btn').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/rollback', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('deploy-result'), resp.ok ? window.t('bot.rolled_back').replace('{id}', data.release_id) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  loadReleases();
+};
+loadReleases();
+
+// -- launch command ------------------------------------------------------------
+let hasCommand = true;
+function gateActions() {
+  // Without a launch command there is nothing to start: disable the
+  // start button, and disable the autostart toggle unless it is
+  // already on (so it can still be turned off).
+  $('start-btn').disabled = !hasCommand;
+  $('start-btn').title = hasCommand ? '' : window.t('dash.nocmd_title');
+  const asT = $('autostart-toggle');
+  if (asT) {
+    asT.disabled = !hasCommand && !asT.checked;
+    asT.title = hasCommand ? '' : window.t('dash.nocmd_title');
+  }
+}
+function renderCommand(data) {
+  $('cmd-current').textContent = data.effective.join(' ');
+  $('cmd-kind').textContent = data.override ? window.t('bot.cmd_custom') : window.t('bot.cmd_default');
+  $('cmd-input').value = (data.friendly || data.effective).join(' ');
+  $('cmd-expanded').textContent = data.effective.join(' ');
+  hasCommand = data.effective.length > 0;
+  gateActions();
+}
+async function loadCommand() {
+  const resp = await fetch('/api/bots/' + botId + '/command');
+  if (resp.ok) renderCommand(await resp.json());
+}
+$('cmd-save').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/command', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command: $('cmd-input').value }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.ok) { renderCommand(data); showResult($('cmd-result'), window.t('bot.cmd_saved')); }
+  else showResult($('cmd-result'), window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+};
+$('cmd-reset').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/command', { method: 'DELETE' });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.ok) { renderCommand(data); showResult($('cmd-result'), window.t('bot.cmd_saved')); }
+  else showResult($('cmd-result'), window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+};
+loadCommand();
+
+// -- restart policy + autostart ---------------------------------------------------
+async function loadBehavior() {
+  const rp = await fetch('/api/bots/' + botId + '/restart-policy');
+  if (rp.ok) $('rp-select').value = (await rp.json()).policy;
+  const as = await fetch('/api/bots/' + botId + '/autostart');
+  if (as.ok) $('autostart-toggle').checked = (await as.json()).autostart;
+  const pv = await fetch('/api/bots/' + botId + '/python-version');
+  if (pv.ok) {
+    const data = await pv.json();
+    const sel = $('py-select');
+    sel.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = window.t('bot.python_default') + ' (' + data.default + ')';
+    sel.appendChild(def);
+    for (const v of data.installed) {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v;
+      sel.appendChild(opt);
+    }
+    for (const v of data.installable) {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v + ' ' + window.t('bot.python_install_suffix');
+      sel.appendChild(opt);
+    }
+    sel.value = data.version || '';
+  }
+}
+$('py-select').onchange = async () => {
+  const value = $('py-select').value;
+  const resp = await apiFetch('/api/bots/' + botId + '/python-version', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version: value === '' ? null : value }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('py-result'), resp.ok ? window.t('bot.behavior_saved') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  if (!resp.ok) loadBehavior();
+};
+$('rp-select').onchange = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/restart-policy', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ policy: $('rp-select').value }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('rp-result'), resp.ok ? window.t('bot.behavior_saved') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  if (!resp.ok) loadBehavior();
+};
+$('autostart-toggle').onchange = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/autostart', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ autostart: $('autostart-toggle').checked }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  showResult($('autostart-result'), resp.ok ? window.t('bot.behavior_saved') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  if (!resp.ok) loadBehavior();
+  gateActions();
+};
+loadBehavior().then(gateActions);
+
+// -- live status: state, uptime and disk, refreshed every second ----------------
+async function pollStatus() {
+  const resp = await fetch('/api/bots/' + botId + '/status').catch(() => null);
+  if (!resp || !resp.ok) return;
+  const data = await resp.json();
+  const badge = $('state-badge');
+  badge.textContent = data.state;
+  badge.className = 'badge ' + data.state;
+  $('meta-uptime').textContent = data.uptime_text
+    ? window.t('bot.uptime') + ' ' + data.uptime_text + ' · ' : '';
+  $('meta-release').textContent = data.release_id
+    ? window.t('bot.release') + ' ' + data.release_id + ' · ' : '';
+  $('meta-disk').textContent = data.disk_text;
+}
+setInterval(pollStatus, 1000);
+function refreshUsageSoon() { pollStatus(); }
+
+// -- environment -------------------------------------------------------------
+async function loadEnv() {
+  const resp = await fetch('/api/bots/' + botId + '/env');
+  const data = await resp.json();
+  $('env-backend-label').textContent = data.backend;
+  $('env-backend').value = data.backend;
+  const box = $('env-keys');
+  box.textContent = '';
+  if (!data.keys.length) box.textContent = window.t('bot.env_none');
+  for (const key of data.keys) {
+    const row = document.createElement('p');
+    const label = document.createElement('code');
+    label.textContent = key;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'secondary';
+    btn.textContent = window.t('bot.env_delete');
+    btn.onclick = async () => {
+      if (!confirm(window.t('bot.env_delete_confirm').replace('{key}', key))) return;
+      const r = await apiFetch('/api/bots/' + botId + '/env/' + encodeURIComponent(key), { method: 'DELETE' });
+      if (!r.ok) { showResult($('env-result'), window.t('bot.failed').replace('{detail}', r.status)); return; }
+      showResult($('env-result'), window.t('bot.env_deleted'));
+      loadEnv();
+    };
+    row.append(label, document.createTextNode(' '), btn);
+    box.appendChild(row);
+  }
+  $('dotenv-mode').checked = !!data.dotenv_mode;
+  $('dotenv-warning').hidden = !data.dotenv_mode;
+  $('dotenv-badge').hidden = !data.dotenv_mode;
+}
+$('env-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const env = {};
+  for (const line of $('env-text').value.split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const i = t.indexOf('=');
+    if (i < 0) { showResult($('env-result'), window.t('bot.bad_line').replace('{line}', t)); return; }
+    env[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+  }
+  const resp = await apiFetch('/api/bots/' + botId + '/env', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ env, backend: $('env-backend').value }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { showResult($('env-result'), window.t('bot.failed').replace('{detail}', data.detail || resp.status)); return; }
+  let msg = window.t('bot.env_saved');
+  if (data.bot_identity) msg += ' ' + window.t('bot.discord_bot').replace('{username}', data.bot_identity.username).replace('{id}', data.bot_identity.id);
+  if (data.warnings && data.warnings.length) msg += ' ' + window.t('bot.warnings').replace('{warnings}', data.warnings.join(' / '));
+  showResult($('env-result'), msg);
+  $('env-text').value = '';
+  loadEnv();
+});
+$('dotenv-mode').onchange = async () => {
+  const enabled = $('dotenv-mode').checked;
+  // Enabling writes secrets to disk in plaintext: make the operator
+  // confirm with the warning in front of them, not just notice it after.
+  if (enabled && !confirm(window.t('bot.dotenv_warning'))) {
+    $('dotenv-mode').checked = false;
+    return;
+  }
+  await apiFetch('/api/bots/' + botId + '/dotenv-mode', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  $('dotenv-warning').hidden = !enabled;
+  $('dotenv-badge').hidden = !enabled;
+};
+loadEnv();
+
+// -- webhook -------------------------------------------------------------------
+async function loadWebhook() {
+  const resp = await fetch('/api/bots/' + botId + '/webhook');
+  const data = await resp.json();
+  $('webhook-status').textContent = data.configured ? window.t('bot.configured') : window.t('bot.not_configured');
+}
+$('webhook-rotate').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/webhook-secret', { method: 'POST' });
+  const data = await resp.json();
+  $('webhook-secret').textContent = window.t('bot.webhook_new_secret').replace('{secret}', data.secret);
+  loadWebhook();
+};
+loadWebhook();
+
+// -- files -----------------------------------------------------------------------
+let filePath = '';
+const writableZone = () => ['data', 'edit'].includes($('file-zone').value);
+async function loadFiles() {
+  const zone = $('file-zone').value;
+  $('file-path').textContent = '/' + filePath;
+  const resp = await fetch('/api/bots/' + botId + '/files?zone=' + zone + '&path=' + encodeURIComponent(filePath));
+  const tbody = $('file-rows');
+  tbody.textContent = '';
+  if (!resp.ok) return;
+  const data = await resp.json();
+  for (const entry of data.entries) {
+    const tr = document.createElement('tr');
+    const nameCell = document.createElement('td');
+    if (entry.kind === 'dir') {
+      const a = document.createElement('a');
+      a.href = '#';
+      a.textContent = entry.name + '/';
+      a.onclick = (e) => { e.preventDefault(); if (!closeEditor()) return; filePath = filePath ? filePath + '/' + entry.name : entry.name; loadFiles(); };
+      nameCell.appendChild(a);
+    } else {
+      nameCell.textContent = entry.name;
+    }
+    const kindCell = document.createElement('td'); kindCell.textContent = entry.kind;
+    const sizeCell = document.createElement('td'); sizeCell.textContent = entry.size == null ? '' : entry.size;
+    const modCell = document.createElement('td'); modCell.textContent = entry.mtime ? new Date(entry.mtime * 1000).toLocaleString() : '';
+    const actCell = document.createElement('td');
+    if (entry.kind === 'file') {
+      const open = document.createElement('button');
+      open.className = 'secondary'; open.textContent = window.t('bot.open');
+      open.onclick = () => openFile(entry.name);
+      actCell.appendChild(open);
+      const dl = document.createElement('a');
+      dl.href = '/api/bots/' + botId + '/files/download?zone=' + zone + '&path=' + encodeURIComponent((filePath ? filePath + '/' : '') + entry.name);
+      dl.textContent = window.t('bot.download');
+      actCell.appendChild(document.createTextNode(' '));
+      actCell.appendChild(dl);
+    }
+    if (writableZone() && entry.kind !== 'symlink') {
+      const del = document.createElement('button');
+      del.className = 'danger'; del.textContent = window.t('bot.delete');
+      del.onclick = async () => {
+        if (!confirm(window.t('bot.file_delete_confirm').replace('{name}', entry.name))) return;
+        await apiFetch('/api/bots/' + botId + '/files?zone=' + zone + '&path=' + encodeURIComponent((filePath ? filePath + '/' : '') + entry.name), { method: 'DELETE' });
+        loadFiles();
+      };
+      actCell.appendChild(document.createTextNode(' '));
+      actCell.appendChild(del);
+    }
+    tr.appendChild(nameCell); tr.appendChild(kindCell); tr.appendChild(sizeCell); tr.appendChild(modCell); tr.appendChild(actCell);
+    tbody.appendChild(tr);
+  }
+}
+let editor = null;
+let editorDirty = false;
+let editorRel = '';
+let editorZone = 'data';
+function modeFor(name) {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  return { py: 'python', yml: 'yaml', yaml: 'yaml', json: 'javascript', js: 'javascript', html: 'htmlmixed', css: 'css', md: 'markdown', sh: 'shell' }[ext] || null;
+}
+function ensureEditor() {
+  if (editor || typeof CodeMirror === 'undefined') return;
+  editor = CodeMirror.fromTextArea($('editor-text'), {
+    lineNumbers: true, indentUnit: 4,
+    extraKeys: { 'Ctrl-S': () => saveFile(), 'Cmd-S': () => saveFile() },
+  });
+  editor.on('change', (_cm, change) => {
+    if (change.origin === 'setValue') return;
+    editorDirty = true;
+    $('editor-dirty').hidden = false;
+  });
+}
+function setEditorContent(content, name) {
+  ensureEditor();
+  if (editor) {
+    editor.setValue(content);
+    editor.setOption('mode', modeFor(name));
+    editor.clearHistory();
+    setTimeout(() => editor.refresh(), 0);
+  } else {
+    $('editor-text').value = content;
+  }
+  editorDirty = false;
+  $('editor-dirty').hidden = true;
+}
+function editorContent() {
+  return editor ? editor.getValue() : $('editor-text').value;
+}
+function setSaveStatus(kind, detail) {
+  const el = $('editor-result');
+  if (kind === 'saving') { el.className = 'muted'; el.textContent = window.t('bot.saving'); }
+  else if (kind === 'ok') { el.className = 'ok-text'; el.textContent = '✓ ' + window.t('bot.saved_at').replace('{time}', new Date().toLocaleTimeString()); }
+  else if (kind === 'error') { el.className = 'error-text'; el.textContent = window.t('bot.save_failed').replace('{detail}', detail); }
+  else { el.className = ''; el.textContent = ''; }
+}
+function closeEditor() {
+  if (editorDirty && !confirm(window.t('bot.unsaved_confirm'))) return false;
+  editorDirty = false;
+  $('editor-dirty').hidden = true;
+  $('file-editor').hidden = true;
+  return true;
+}
+async function openFile(name) {
+  if (editorDirty && !confirm(window.t('bot.unsaved_confirm'))) return;
+  const zone = $('file-zone').value;
+  const rel = (filePath ? filePath + '/' : '') + name;
+  const resp = await fetch('/api/bots/' + botId + '/files/content?zone=' + zone + '&path=' + encodeURIComponent(rel));
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.kind !== 'text') { alert(window.t('bot.cannot_edit')); return; }
+  editorRel = rel;
+  editorZone = zone;
+  $('editor-path').textContent = rel;
+  setEditorContent(data.content, name);
+  $('editor-save').disabled = !writableZone();
+  setSaveStatus('clear');
+  $('file-editor').hidden = false;
+  if (editor) editor.refresh();
+}
+async function saveFile() {
+  if (!editorRel) return true;
+  setSaveStatus('saving');
+  $('editor-save').disabled = true;
+  const resp = await apiFetch('/api/bots/' + botId + '/files/content', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ zone: editorZone, path: editorRel, content: editorContent() }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  $('editor-save').disabled = !writableZone();
+  if (resp.ok) {
+    editorDirty = false;
+    $('editor-dirty').hidden = true;
+    setSaveStatus('ok');
+    return true;
+  }
+  setSaveStatus('error', data.detail || String(resp.status));
+  return false;
+}
+$('editor-save').onclick = () => saveFile();
+$('editor-close').onclick = () => closeEditor();
+$('editor-close-top').onclick = () => closeEditor();
+$('file-zone').onchange = () => {
+  if (!$('file-editor').hidden && !closeEditor()) { $('file-zone').value = editorZone; return; }
+  filePath = ''; loadFiles();
+};
+$('file-up').onclick = () => {
+  if (!closeEditor()) return;
+  filePath = filePath.split('/').slice(0, -1).join('/');
+  loadFiles();
+};
+$('file-newdir').onclick = async () => {
+  const name = prompt(window.t('bot.folder_name'));
+  if (!name) return;
+  await apiFetch('/api/bots/' + botId + '/files/mkdir', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ zone: $('file-zone').value, path: (filePath ? filePath + '/' : '') + name }),
+  });
+  loadFiles();
+};
+$('file-newfile').onclick = async () => {
+  const name = prompt(window.t('bot.file_name'));
+  if (!name) return;
+  await apiFetch('/api/bots/' + botId + '/files/content', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ zone: $('file-zone').value, path: (filePath ? filePath + '/' : '') + name, content: '' }),
+  });
+  loadFiles();
+};
+loadFiles();
+
+// -- release edit session ----------------------------------------------------------
+async function loadEditSession() {
+  const resp = await fetch('/api/bots/' + botId + '/edit-session');
+  const data = await resp.json().catch(() => ({}));
+  const active = !!data.active;
+  $('edit-begin').hidden = active;
+  $('edit-commit').hidden = !active;
+  $('edit-discard').hidden = !active;
+  $('zone-edit-option').hidden = !active;
+  $('edit-session-status').textContent = active
+    ? (data.base_release_id
+        ? window.t('bot.editing_based_on').replace('{id}', data.base_release_id)
+        : window.t('bot.editing_scratch'))
+    : '';
+  if (!active && $('file-zone').value === 'edit') {
+    $('file-zone').value = 'data';
+    filePath = '';
+    loadFiles();
+  }
+  return active;
+}
+$('edit-begin').onclick = async () => {
+  const resp = await apiFetch('/api/bots/' + botId + '/edit-session', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    $('edit-result').className = 'error-text';
+    $('edit-result').textContent = window.t('bot.failed').replace('{detail}', data.detail || resp.status);
+    return;
+  }
+  $('edit-result').textContent = '';
+  await loadEditSession();
+  $('file-zone').value = 'edit';
+  filePath = '';
+  editorDirty = false;
+  $('editor-dirty').hidden = true;
+  $('file-editor').hidden = true;
+  loadFiles();
+};
+$('edit-discard').onclick = async () => {
+  if (!confirm(window.t('bot.edit_discard_confirm'))) return;
+  await apiFetch('/api/bots/' + botId + '/edit-session', { method: 'DELETE' });
+  if ($('file-zone').value === 'edit') $('file-zone').value = 'data';
+  filePath = '';
+  editorDirty = false;
+  $('editor-dirty').hidden = true;
+  $('file-editor').hidden = true;
+  $('edit-result').textContent = '';
+  await loadEditSession();
+  loadFiles();
+};
+$('edit-commit').onclick = async () => {
+  if (editorDirty && editorZone === 'edit') {
+    if (!await saveFile()) return;
+  }
+  $('edit-result').className = 'muted';
+  $('edit-result').textContent = window.t('bot.saving');
+  const resp = await apiFetch('/api/bots/' + botId + '/edit-session/commit', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    $('edit-result').className = 'error-text';
+    $('edit-result').textContent = window.t('bot.failed').replace('{detail}', data.detail || resp.status);
+    return;
+  }
+  $('edit-result').className = 'ok-text';
+  $('edit-result').textContent = '✓ ' + window.t('bot.edit_committed').replace('{id}', data.release_id);
+  if (data.state) {
+    $('state-badge').textContent = data.state;
+    $('state-badge').className = 'badge ' + data.state;
+  }
+  editorDirty = false;
+  $('editor-dirty').hidden = true;
+  $('file-editor').hidden = true;
+  await loadEditSession();
+  loadReleases();
+};
+loadEditSession();
+
+// -- packages ------------------------------------------------------------------------
+// Both package cards run installs as background jobs on the server
+// and poll the install-log endpoint: output streams into a
+// scrollable frame while the install runs, and a close button
+// appears when it finishes (closing discards the server-side log).
+function installCard(prefix, kind, reload) {
+  const box = $(prefix + '-output');
+  const result = $(prefix + '-result');
+  const closeBtn = $(prefix + '-clear');
+  let timer = null;
+  function render(data) {
+    if (data.output) {
+      const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.hidden = false;
+      box.textContent = data.output;
+      if (nearBottom) box.scrollTop = box.scrollHeight;
+    }
+    if (data.ok === true) {
+      result.className = 'ok-text';
+      result.textContent = '✓ ' + window.t('bot.package_done');
+    } else if (data.ok === false) {
+      result.className = 'error-text';
+      result.textContent = window.t('bot.install_failed');
+    }
+  }
+  async function poll() {
+    const resp = await fetch('/api/bots/' + botId + '/install-log?kind=' + kind);
+    const data = await resp.json().catch(() => ({}));
+    render(data);
+    if (data.running) { timer = setTimeout(poll, 1200); return; }
+    timer = null;
+    if (data.ok !== null && data.ok !== undefined) { closeBtn.hidden = false; reload(); }
+  }
+  function begin() {
+    if (timer) clearTimeout(timer);
+    result.className = 'muted';
+    result.textContent = window.t('bot.installing');
+    closeBtn.hidden = true;
+    box.hidden = false;
+    box.textContent = '';
+    poll();
+  }
+  async function attach() {
+    const resp = await fetch('/api/bots/' + botId + '/install-log?kind=' + kind);
+    const data = await resp.json().catch(() => ({}));
+    if (!data.output && !data.running) return;
+    box.hidden = false;
+    render(data);
+    box.scrollTop = box.scrollHeight;
+    if (data.running) {
+      result.className = 'muted';
+      result.textContent = window.t('bot.installing');
+      timer = setTimeout(poll, 1200);
+    } else {
+      closeBtn.hidden = false;
+    }
+  }
+  function fail(resp, data) {
+    result.className = 'error-text';
+    result.textContent = window.t('bot.failed').replace('{detail}', data.detail || resp.status);
+    if (resp.status === 409) attach();
+  }
+  closeBtn.onclick = async () => {
+    await apiFetch('/api/bots/' + botId + '/install-log?kind=' + kind, { method: 'DELETE' });
+    box.hidden = true;
+    box.textContent = '';
+    result.textContent = '';
+    closeBtn.hidden = true;
+  };
+  return { begin, fail, attach };
+}
+
+async function loadPackages() {
+  const resp = await fetch('/api/bots/' + botId + '/packages');
+  const data = await resp.json().catch(() => ({}));
+  const extrasEl = $('pkg-extras');
+  extrasEl.textContent = '';
+  if (!data.extras || !data.extras.length) {
+    extrasEl.textContent = window.t('bot.none');
+  }
+  for (const spec of data.extras || []) {
+    const label = document.createElement('span');
+    label.textContent = spec + ' ';
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = window.t('bot.delete');
+    btn.onclick = () => removePackage(spec);
+    label.appendChild(btn);
+    extrasEl.appendChild(label);
+    extrasEl.appendChild(document.createTextNode(' '));
+  }
+  const installed = data.installed || [];
+  $('pkg-installed').textContent = installed.length
+    ? installed.map((p) => p.name + ' ' + p.version).join(', ')
+    : window.t('bot.none');
+}
+const pkgCard = installCard('pkg', 'pip', loadPackages);
+$('pkg-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const spec = $('pkg-spec').value.trim();
+  if (!spec) return;
+  const resp = await apiFetch('/api/bots/' + botId + '/packages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spec }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { pkgCard.fail(resp, data); return; }
+  $('pkg-spec').value = '';
+  pkgCard.begin();
+};
+async function removePackage(spec) {
+  const resp = await apiFetch('/api/bots/' + botId + '/packages', {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spec }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { pkgCard.fail(resp, data); return; }
+  pkgCard.begin();
+}
+loadPackages();
+pkgCard.attach();
+
+// -- system packages -------------------------------------------------------------------
+async function loadSyspackages() {
+  const resp = await fetch('/api/bots/' + botId + '/syspackages');
+  const data = await resp.json().catch(() => ({}));
+  const declaredEl = $('syspkg-declared');
+  declaredEl.textContent = '';
+  if (!data.declared || !data.declared.length) {
+    declaredEl.textContent = window.t('bot.none');
+  }
+  for (const name of data.declared || []) {
+    const label = document.createElement('span');
+    label.textContent = name + ' ';
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = window.t('bot.delete');
+    btn.onclick = () => removeSyspackage(name);
+    label.appendChild(btn);
+    declaredEl.appendChild(label);
+    declaredEl.appendChild(document.createTextNode(' '));
+  }
+  const installed = data.installed || [];
+  $('syspkg-installed').textContent = installed.length
+    ? installed.map((p) => p.name + ' ' + p.version).join(', ')
+    : window.t('bot.none');
+}
+const syspkgCard = installCard('syspkg', 'sys', loadSyspackages);
+$('syspkg-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const spec = $('syspkg-spec').value.trim();
+  if (!spec) return;
+  const resp = await apiFetch('/api/bots/' + botId + '/syspackages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spec }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { syspkgCard.fail(resp, data); return; }
+  $('syspkg-spec').value = '';
+  syspkgCard.begin();
+};
+async function removeSyspackage(name) {
+  const resp = await apiFetch('/api/bots/' + botId + '/syspackages', {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spec: name }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) { syspkgCard.fail(resp, data); return; }
+  syspkgCard.begin();
+}
+loadSyspackages();
+syspkgCard.attach();
+
+// -- console + log ---------------------------------------------------------------
+const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+const logEl = document.getElementById('log');
+// Display-only clear: the log file itself is untouched, and lines
+// written afterwards keep arriving as usual.
+document.getElementById('log-clear').onclick = () => { logEl.textContent = ''; };
+let logRetryMs = 1000;
+function connectLogWs() {
+  const ws = new WebSocket(proto + location.host + '/ws/bots/' + botId + '/log');
+  ws.onopen = () => {
+    logRetryMs = 1000;
+    // The server replays the recent tail on every connect; start
+    // from a clean slate so a reconnect does not duplicate it.
+    logEl.textContent = '';
+  };
+  ws.onmessage = (event) => {
+    const { lines } = JSON.parse(event.data);
+    // Follow the tail only while the reader is at the bottom: scrolling
+    // up to read earlier output must not be yanked back down every time
+    // a new line arrives.
+    const atBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+    for (const line of lines) {
+      logEl.appendChild(document.createTextNode(line + '\n'));
+    }
+    while (logEl.childNodes.length > 2000) logEl.removeChild(logEl.firstChild);
+    if (atBottom) logEl.scrollTop = logEl.scrollHeight;
+  };
+  ws.onclose = () => {
+    setTimeout(connectLogWs, logRetryMs);
+    logRetryMs = Math.min(logRetryMs * 2, 10000);
+  };
+}
+connectLogWs();
+const term = new Terminal({
+  convertEol: false,
+  fontSize: 13,
+  // Bot output is untrusted: never let it turn into clickable links
+  // (OSC 8) or follow non-http protocols (PLAN 3.5).
+  linkHandler: { activate: () => undefined, allowNonHttpProtocols: false },
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById('terminal'));
+fit.fit();
+let consoleWs = null;
+let consoleRetryMs = 1000;
+let consoleTarget = 'main';
+// The server forwards the pane's raw byte stream, so the terminal
+// behaves like a hypervisor web console — real scrollback, no
+// snapshot redraws. This stream is the console's only mode.
+function consoleSend(payload) {
+  if (consoleWs && consoleWs.readyState === WebSocket.OPEN) {
+    consoleWs.send(payload);
+  }
+}
+function connectConsoleWs() {
+  const ws = new WebSocket(proto + location.host + '/ws/bots/' + botId + '/console?target=' + consoleTarget);
+  consoleWs = ws;
+  ws.binaryType = 'arraybuffer';
+  let opened = false;
+  ws.onopen = () => {
+    opened = true;
+    consoleRetryMs = 1000;
+    // Start from a blank terminal: the pane only ever holds the
+    // current run, and the attach repaint (or the snapshot frame)
+    // redraws it; anything left here belongs to a previous run.
+    term.reset();
+    ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+  };
+  ws.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      term.write(new Uint8Array(event.data));
+      return;
+    }
+  };
+  ws.onclose = () => {
+    // The stream behind the socket ended (the bot stopped or
+    // restarted, or the helper gave up waiting for it). Reconnect
+    // with backoff so the console recovers on its own instead of
+    // freezing on the last frame until the page is reloaded.
+    if (opened) term.reset();
+    setTimeout(connectConsoleWs, consoleRetryMs);
+    consoleRetryMs = Math.min(consoleRetryMs * 2, 10000);
+  };
+}
+connectConsoleWs();
+function switchConsoleTarget(target) {
+  if (consoleTarget === target) return;
+  consoleTarget = target;
+  $('console-target-main').className = target === 'main' ? '' : 'secondary';
+  $('console-target-shell').className = target === 'shell' ? '' : 'secondary';
+  if (consoleWs) {
+    consoleWs.onclose = null;
+    consoleWs.close();
+  }
+  consoleRetryMs = 1000;
+  term.reset();
+  connectConsoleWs();
+}
+$('console-target-main').onclick = () => switchConsoleTarget('main');
+$('console-target-shell').onclick = () => switchConsoleTarget('shell');
+
+// -- run a file from data/ in the operator shell --------------------------------
+async function collectDataFiles(rel, depth, out) {
+  if (depth > 6 || out.length >= 300) return;
+  const resp = await fetch('/api/bots/' + botId + '/files?zone=data&path=' + encodeURIComponent(rel));
+  if (!resp.ok) return;
+  const data = await resp.json();
+  for (const entry of data.entries) {
+    const path = rel ? rel + '/' + entry.name : entry.name;
+    if (entry.kind === 'file') out.push(path);
+    else if (entry.kind === 'dir') await collectDataFiles(path, depth + 1, out);
+  }
+}
+$('run-file-open').onclick = async () => {
+  const box = $('run-file-box');
+  if (!box.hidden) { box.hidden = true; return; }
+  const files = [];
+  await collectDataFiles('', 0, files);
+  const sel = $('run-file-select');
+  sel.innerHTML = '';
+  for (const path of files) {
+    const opt = document.createElement('option');
+    opt.value = path;
+    opt.textContent = path;
+    sel.appendChild(opt);
+  }
+  box.hidden = files.length === 0;
+  if (!files.length) showResult($('run-file-result'), window.t('bot.run_file_empty'));
+};
+$('run-file-cancel').onclick = () => { $('run-file-box').hidden = true; };
+// Command edit: an optional argument string for the chosen file
+// (e.g. --no-install for an install script). The server composes
+// the full line and quotes every argument; the preview shows
+// exactly what will be typed into the shell.
+async function refreshRunFilePreview() {
+  const path = $('run-file-select').value;
+  if (!path) { $('run-file-preview').textContent = ''; return; }
+  const resp = await apiFetch('/api/bots/' + botId + '/console/run-file', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, args: $('run-file-args').value, preview: true }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  $('run-file-preview').textContent = resp.ok ? data.command : '';
+}
+$('run-file-edit').onclick = () => {
+  const editBox = $('run-file-edit-box');
+  editBox.hidden = !editBox.hidden;
+  if (!editBox.hidden) refreshRunFilePreview();
+};
+$('run-file-select').addEventListener('change', () => {
+  if (!$('run-file-edit-box').hidden) refreshRunFilePreview();
+});
+let runFilePreviewTimer = null;
+$('run-file-args').addEventListener('input', () => {
+  if (runFilePreviewTimer) clearTimeout(runFilePreviewTimer);
+  runFilePreviewTimer = setTimeout(refreshRunFilePreview, 300);
+});
+$('run-file-go').onclick = async () => {
+  const path = $('run-file-select').value;
+  if (!path) return;
+  const args = $('run-file-edit-box').hidden ? '' : $('run-file-args').value;
+  const resp = await apiFetch('/api/bots/' + botId + '/console/run-file', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, args }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.ok) {
+    $('run-file-box').hidden = true;
+    showResult($('run-file-result'), window.t('bot.run_file_ran').replace('{cmd}', data.command));
+    switchConsoleTarget('shell');
+  } else {
+    showResult($('run-file-result'), window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  }
+};
+term.onData((data) => {
+  consoleSend(new TextEncoder().encode(data));
+});
+term.onResize(({ cols, rows }) => {
+  consoleSend(JSON.stringify({ type: 'resize', cols, rows }));
+});
+window.addEventListener('resize', () => fit.fit());
+
+// -- tabs ----------------------------------------------------------------------
+document.querySelectorAll('.tabs button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('[data-panel]').forEach((panel) => {
+      panel.hidden = panel.getAttribute('data-panel') !== btn.dataset.tab;
+    });
+    if (btn.dataset.tab === 'console') fit.fit();
+    if (btn.dataset.tab === 'files' && editor) editor.refresh();
+  });
+});
+</script>
+{% endblock %}

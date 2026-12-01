@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ t('dash.title') }}</h1>
+{% if user.is_superuser and not user.totp_enabled %}
+<p class="notice">{{ t('dash.totp_notice') }}</p>
+{% endif %}
+<div class="card">
+  <h2>{{ t('dash.add_bot') }}</h2>
+  <form id="create-form">
+    <input type="text" id="bot-name" placeholder="{{ t('dash.bot_name') }}" required>
+    <input type="text" id="bot-command" placeholder="{{ t('dash.bot_command') }}" style="width: 45%;">
+    <select id="bot-python"></select>
+    <button type="submit">{{ t('dash.create') }}</button>
+    <span id="create-error" class="error"></span>
+  </form>
+  <div id="nocmd-modal" hidden style="position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50;">
+    <div class="card" style="max-width: 30rem; margin: 12vh auto; padding: 1rem 1.25rem;">
+      <p>{{ t('dash.nocmd_warning') }}</p>
+      <p>
+        <button type="button" id="nocmd-proceed">{{ t('dash.nocmd_proceed') }}</button>
+        <button type="button" class="secondary" id="nocmd-cancel">{{ t('dash.nocmd_cancel') }}</button>
+      </p>
+    </div>
+  </div>
+  <p class="muted">{{ t('dash.add_note') }}</p>
+</div>
+<div class="card">
+<table>
+  <thead><tr><th>{{ t('dash.name') }}</th><th>{{ t('dash.state') }}</th><th></th></tr></thead>
+  <tbody id="bot-rows">
+  {% for bot in bots %}
+    <tr>
+      <td><a href="/bots/{{ bot.id }}">{{ bot.id }}</a></td>
+      <td><span class="badge {{ bot.state }}" data-state-for="{{ bot.id }}">{{ bot.state }}</span>{% if bot.dotenv_mode %} <span class="badge backoff" title="dotenv compatibility mode: secrets are also written as plaintext data/.env">dotenv</span>{% endif %}</td>
+      <td>
+        <button data-action="start" data-bot="{{ bot.id }}"{% if not bot.has_command %} disabled title="{{ t('dash.nocmd_title') }}"{% endif %}>{{ t('dash.start') }}</button>
+        <button class="secondary" data-action="stop" data-bot="{{ bot.id }}">{{ t('dash.stop') }}</button>
+        <button class="danger" data-action="delete" data-bot="{{ bot.id }}">{{ t('dash.delete') }}</button>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<script>
+fetch('/api/pythons').then(async (resp) => {
+  if (!resp.ok) return;
+  const data = await resp.json();
+  const sel = document.getElementById('bot-python');
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = window.t('bot.python_version') + ' ' + data.default + ' (' + window.t('bot.python_default') + ')';
+  sel.appendChild(def);
+  for (const v of data.installed) {
+    if (v === data.default) continue;
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = window.t('bot.python_version') + ' ' + v;
+    sel.appendChild(opt);
+  }
+  for (const v of data.installable) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = window.t('bot.python_version') + ' ' + v + ' ' + window.t('bot.python_install_suffix');
+    sel.appendChild(opt);
+  }
+}).catch(() => {});
+async function doCreate(command) {
+  const name = document.getElementById('bot-name').value.trim();
+  const python = document.getElementById('bot-python').value;
+  const payload = { name, command };
+  if (python) payload.python_version = python;
+  const resp = await apiFetch('/api/bots', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    document.getElementById('create-error').textContent = data.detail || resp.status;
+    return;
+  }
+  location.reload();
+}
+document.getElementById('create-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = document.getElementById('bot-command').value.trim();
+  if (!raw) {
+    // No launch command: warn first; the bot can be created anyway
+    // and given a command later, it just cannot start until then.
+    document.getElementById('nocmd-modal').hidden = false;
+    return;
+  }
+  doCreate(raw.split(/\s+/));
+});
+document.getElementById('nocmd-proceed').addEventListener('click', () => {
+  document.getElementById('nocmd-modal').hidden = true;
+  doCreate([]);
+});
+document.getElementById('nocmd-cancel').addEventListener('click', () => {
+  document.getElementById('nocmd-modal').hidden = true;
+});
+document.querySelectorAll('button[data-action]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const bot = btn.dataset.bot;
+    if (btn.dataset.action === 'delete') {
+      if (!confirm(window.t('dash.delete_confirm').replace('{name}', bot))) return;
+      await apiFetch('/api/bots/' + bot, { method: 'DELETE' });
+      location.reload();
+      return;
+    }
+    await apiFetch('/api/bots/' + bot + '/' + btn.dataset.action, { method: 'POST' });
+  });
+});
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/overview');
+ws.onmessage = (event) => {
+  for (const bot of JSON.parse(event.data)) {
+    const badge = document.querySelector('[data-state-for="' + bot.id + '"]');
+    if (badge) { badge.textContent = bot.state; badge.className = 'badge ' + bot.state; }
+  }
+};
+</script>
+{% endblock %}

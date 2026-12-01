@@ -1,0 +1,15 @@
+# Local gates that mirror CI (ruff + mypy) so obvious defects are
+# caught before a commit, not after a push. Enable once per clone:
+#   pip install -e ".[dev]" && pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: mypy botmgr
+        language: system
+        pass_filenames: false
