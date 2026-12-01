@@ -118,11 +118,7 @@
     <button type="button" class="secondary" id="console-target-shell">{{ t('bot.console_shell') }}</button>
     <span class="muted">{{ t('bot.console_shell_note') }}</span>
   </p>
-  <p>
-    <button type="button" class="secondary" id="console-copy">{{ t('bot.console_copy') }}</button>
-    <button type="button" class="secondary" id="console-paste">{{ t('bot.console_paste') }}</button>
-    <span class="muted">{{ t('bot.console_copypaste_hint') }}</span>
-  </p>
+  <p class="muted">{{ t('bot.console_copypaste_hint') }}</p>
   <p>
     <button type="button" class="secondary" id="run-file-open">{{ t('bot.run_file') }}</button>
     <span id="run-file-box" hidden>
@@ -1096,26 +1092,20 @@ function switchConsoleTarget(target) {
 $('console-target-main').onclick = () => switchConsoleTarget('main');
 $('console-target-shell').onclick = () => switchConsoleTarget('shell');
 
-// -- console copy & paste ---------------------------------------------------------
+// -- console copy -----------------------------------------------------------------
 // The pane stream turns on mouse reporting (tmux), so a plain drag
 // selects inside the session; Shift+drag selects in the terminal
 // itself, and only that selection can be copied to the clipboard.
+// Paste needs no code here: the browser's own paste (Ctrl+V) reaches
+// the terminal as a paste event, which xterm forwards as input —
+// reading the clipboard from script instead would make the browser
+// ask for paste permission and race the native paste.
 function consoleCopySelection() {
   if (!term.hasSelection() || !navigator.clipboard || !navigator.clipboard.writeText) {
     return false;
   }
   navigator.clipboard.writeText(term.getSelection()).catch(() => {});
   return true;
-}
-function consolePasteText(text) {
-  if (text) {
-    consoleSend(new TextEncoder().encode(text));
-  }
-}
-function consolePasteFromClipboard() {
-  if (navigator.clipboard && navigator.clipboard.readText) {
-    navigator.clipboard.readText().then(consolePasteText).catch(() => {});
-  }
 }
 term.attachCustomKeyEventHandler((event) => {
   if (event.type !== 'keydown') {
@@ -1124,10 +1114,6 @@ term.attachCustomKeyEventHandler((event) => {
   const mod = event.ctrlKey || event.metaKey;
   if (mod && event.shiftKey && event.code === 'KeyC') {
     consoleCopySelection();
-    return false;
-  }
-  if (mod && event.shiftKey && event.code === 'KeyV') {
-    consolePasteFromClipboard();
     return false;
   }
   if (mod && !event.shiftKey && event.code === 'KeyC' && term.hasSelection()) {
@@ -1139,18 +1125,6 @@ term.attachCustomKeyEventHandler((event) => {
   }
   return true;
 });
-$('console-copy').onclick = () => {
-  if (!consoleCopySelection()) {
-    term.selectAll();
-    consoleCopySelection();
-    term.clearSelection();
-  }
-  term.focus();
-};
-$('console-paste').onclick = () => {
-  consolePasteFromClipboard();
-  term.focus();
-};
 
 // -- run a file from data/ in the operator shell --------------------------------
 async function collectDataFiles(rel, depth, out) {
