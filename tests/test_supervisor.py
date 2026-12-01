@@ -118,6 +118,27 @@ def test_stop_during_backoff_does_not_signal_anything() -> None:
     assert backend.stopped == []
 
 
+def test_stop_on_attention_bot_does_not_signal_anything() -> None:
+    sup, backend, clock = make_supervisor()
+    sup.start("alpha")
+    ident = sup.identity("alpha")
+    assert ident is not None
+    backend.exits[ident.pid] = 1
+    clock.now = 1.0
+    sup.tick()
+    assert sup.state("alpha") is BotState.ATTENTION
+    sup.stop("alpha")
+    assert sup.state("alpha") is BotState.ATTENTION
+    assert backend.stopped == []
+
+
+def test_stop_on_stopped_bot_is_a_no_op() -> None:
+    sup, backend, _clock = make_supervisor()
+    sup.stop("alpha")
+    assert sup.state("alpha") is BotState.STOPPED
+    assert backend.stopped == []
+
+
 def test_spawn_failure_is_a_startup_failure_and_is_not_retried() -> None:
     sup, backend, _clock = make_supervisor()
     backend.fail_starts = True

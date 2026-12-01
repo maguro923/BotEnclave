@@ -34,6 +34,25 @@ def test_manual_stop_cycle() -> None:
     assert m.state is BotState.STOPPED
 
 
+def test_stop_from_attention_is_a_no_op() -> None:
+    m = BotStateMachine()
+    m.start(now=0.0)
+    m.mark_running(now=0.1)
+    m.mark_exited(now=1.0, exit_code=1)
+    assert m.state is BotState.ATTENTION
+    m.request_stop(now=2.0)
+    assert m.state is BotState.ATTENTION
+
+
+def test_stop_from_stopped_and_secret_pending_is_a_no_op() -> None:
+    m = BotStateMachine()
+    m.request_stop(now=0.0)
+    assert m.state is BotState.STOPPED
+    m.mark_secret_pending(now=0.0)
+    m.request_stop(now=1.0)
+    assert m.state is BotState.SECRET_PENDING
+
+
 def test_first_crash_goes_to_backoff_with_first_delay() -> None:
     m = BotStateMachine()
     m.start(now=0.0)

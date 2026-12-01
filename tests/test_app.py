@@ -294,6 +294,27 @@ def test_unauthenticated_access(env: tuple[TestClient, FakeHelper, Path]) -> Non
     assert client.get("/users").status_code == 401
 
 
+def test_stop_on_attention_and_stopped_bots_returns_state(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    create_bot(admin, "beta")
+    supervisor = client.app.state.supervisor  # type: ignore[attr-defined]
+    machine = supervisor._entry("alpha").machine
+    machine.start(now=0.0)
+    machine.mark_running(now=0.1)
+    machine.mark_exited(now=1.0, exit_code=1)
+    assert supervisor.state("alpha").value == "attention"
+    resp = admin.post("/api/bots/alpha/stop")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"state": "attention"}
+    resp = admin.post("/api/bots/beta/stop")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"state": "stopped"}
+
+
 def test_bot_create_validation(env: tuple[TestClient, FakeHelper, Path]) -> None:
     client, _fake, root = env
     admin = setup_admin(client, root)

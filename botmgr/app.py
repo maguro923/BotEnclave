@@ -85,7 +85,7 @@ from botmgr.pythons import (
 )
 from botmgr.reconcile import reconcile
 from botmgr.secrets import decrypt_text, encrypt_text, load_or_create_cipher
-from botmgr.state import RESTART_POLICIES, BotState
+from botmgr.state import RESTART_POLICIES, BotState, InvalidTransition
 from botmgr.store import StateStore, StoredBot
 from botmgr.supervisor import BusyError, NoCommandError, SecretPendingError, Supervisor
 from botmgr.timeutil import (
@@ -729,6 +729,8 @@ def create_app(config: AppConfig) -> FastAPI:
             await run_in_threadpool(supervisor.stop, stored.bot_id)
         except BusyError:
             raise HTTPException(status_code=409, detail="operation in progress") from None
+        except InvalidTransition:
+            raise HTTPException(status_code=409, detail="bot cannot be stopped now") from None
         audit.record(user.email, "bot.stop", stored.bot_id)
         await refresh_usage(stored.bot_id)
         return {"state": supervisor.state(stored.bot_id).value}

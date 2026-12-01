@@ -54,6 +54,16 @@ _STARTABLE = frozenset(
     }
 )
 
+_NOT_RUNNING = frozenset(
+    {
+        BotState.STOPPED,
+        BotState.CRASHED,
+        BotState.DEGRADED,
+        BotState.ATTENTION,
+        BotState.SECRET_PENDING,
+    }
+)
+
 
 class BotStateMachine:
     def __init__(self, restart_policy: str = DEFAULT_RESTART_POLICY) -> None:
@@ -119,6 +129,8 @@ class BotStateMachine:
         elif self._state is BotState.BACKOFF:
             self._retry_at = None
             self._state = BotState.STOPPED
+        elif self._state in _NOT_RUNNING:
+            pass  # nothing is running: stopping is already satisfied
         else:
             raise InvalidTransition(f"cannot stop from {self._state.value}")
 
