@@ -37,9 +37,10 @@ def start(helper: Helper, script: str) -> dict:
     fixtures = helper.fixtures_dir  # type: ignore[attr-defined]
     launch = {
         "command": ["/usr/bin/python3", str(fixtures / script)],
-        "cwd": str(helper.root / "bots" / BOT / "data"),
+        "cwd": str(helper.root / "bots" / BOT / "current"),
         "env_text": "",
     }
+    helper.handle({"op": "ensure_layout", "bot": BOT})
     resp = helper.handle({"op": "start_bot", "bot": BOT, "launch": launch})
     assert resp["ok"] is True, resp
     result = resp["result"]

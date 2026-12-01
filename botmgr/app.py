@@ -650,11 +650,12 @@ def create_app(config: AppConfig) -> FastAPI:
             if python_version is not None:
                 install_python(python_version, root)
             client.create_user(name)
+            client.ensure_layout(name)
             supervisor.register(
                 name,
                 LaunchConfig(
                     command=tuple(command),
-                    cwd=str(root / "bots" / name / "data"),
+                    cwd=str(root / "bots" / name / "current"),
                     env={},
                 ),
                 owner_id=user.id,
@@ -1044,6 +1045,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.post("/api/bots/{bot_id}/rollback")
     async def rollback(
+        payload: dict[str, object],
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, object]:
@@ -1051,8 +1053,13 @@ def create_app(config: AppConfig) -> FastAPI:
         if quota is not None:
             raise HTTPException(status_code=403, detail=quota)
         bot = stored.bot_id
+        release_id = payload.get("release_id")
+        if not isinstance(release_id, str) or not release_id:
+            raise HTTPException(status_code=400, detail="release_id is required")
         try:
-            result = await run_in_threadpool(deploy_service.rollback, bot)
+            result = await run_in_threadpool(
+                deploy_service.rollback, bot, release_id
+            )
         except DeployError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         audit.record(user.email, "deploy.rollback", bot, f"release={result.release_id}")
@@ -1062,81 +1069,31 @@ def create_app(config: AppConfig) -> FastAPI:
             "state": result.state,
         }
 
-    # -- release edit sessions -----------------------------------------------------
-    @app.get("/api/bots/{bot_id}/edit-session")
-    async def edit_session_status(
-        user: User = Depends(current_user),  # type: ignore[arg-type]
-        stored: StoredBot = Depends(bot_access),
-    ) -> dict[str, object]:
-        base = store.edit_session_base(stored.bot_id)
-        return {"active": base is not None, "base_release_id": base}
-
-    @app.post("/api/bots/{bot_id}/edit-session")
-    async def edit_session_begin(
-        user: User = Depends(current_user),  # type: ignore[arg-type]
-        stored: StoredBot = Depends(bot_access),
-    ) -> dict[str, object]:
-        quota = guest_quota_error(user)
-        if quota is not None:
-            raise HTTPException(status_code=403, detail=quota)
-        bot = stored.bot_id
-
-        def do_begin() -> str:
-            base = client.edit_begin(bot)
-            store.start_edit_session(bot, base)
-            return base
-
-        try:
-            base = await run_in_threadpool(do_begin)
-        except HelperError as exc:
-            raise HTTPException(status_code=400, detail=exc.message) from None
-        audit.record(user.email, "edit.begin", bot, f"base={base or 'scratch'}")
-        return {"base_release_id": base}
-
-    @app.delete("/api/bots/{bot_id}/edit-session")
-    async def edit_session_discard(
+    @app.delete("/api/bots/{bot_id}/releases/{release_id}")
+    async def delete_release(
+        release_id: str,
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, str]:
         bot = stored.bot_id
-
-        def do_discard() -> None:
-            client.edit_discard(bot)
-            store.clear_edit_session(bot)
-
-        await run_in_threadpool(do_discard)
-        audit.record(user.email, "edit.discard", bot)
+        try:
+            await run_in_threadpool(
+                deploy_service.delete_archive, bot, release_id
+            )
+        except DeployError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        audit.record(user.email, "deploy.release_delete", bot, f"release={release_id}")
         return {"status": "ok"}
 
-    @app.post("/api/bots/{bot_id}/edit-session/commit")
-    async def edit_session_commit(
-        user: User = Depends(current_user),  # type: ignore[arg-type]
-        stored: StoredBot = Depends(bot_access),
-    ) -> dict[str, object]:
-        quota = guest_quota_error(user)
-        if quota is not None:
-            raise HTTPException(status_code=403, detail=quota)
-        bot = stored.bot_id
-        try:
-            result = await run_in_threadpool(deploy_service.deploy_edit, bot)
-        except DeployError as exc:
-            audit.record(user.email, "edit.commit.failed", bot, _safe_detail(exc))
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        audit.record(user.email, "edit.commit", bot, f"release={result.release_id}")
-        return {
-            "release_id": result.release_id,
-            "entry": result.entry,
-            "state": result.state,
-        }
-
     # -- extra packages --------------------------------------------------------------
-    def _active_venv(bot: str) -> Path:
-        active = store.active_release(bot)
-        if active is None:
+    def _current_venv(bot: str) -> Path:
+        venv = root / "bots" / bot / "current" / ".venv"
+        if not (venv / "bin" / "python").exists():
             raise HTTPException(
-                status_code=400, detail="this bot has no active release yet"
+                status_code=400,
+                detail="this bot has no virtual environment yet; deploy first",
             )
-        return root / "bots" / bot / "venvs" / active.release_id
+        return venv
 
     # -- package installs: background jobs with a live log ----------------------
     # Installs can run for minutes (a sysroot rebuild fetches indexes
@@ -1225,10 +1182,9 @@ def create_app(config: AppConfig) -> FastAPI:
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, object]:
         bot = stored.bot_id
-        active = store.active_release(bot)
+        venv = root / "bots" / bot / "current" / ".venv"
         installed: list[dict[str, str]] = []
-        if active is not None:
-            venv = root / "bots" / bot / "venvs" / active.release_id
+        if (venv / "bin" / "python").exists():
             installed = await run_in_threadpool(packages.list_installed, venv)
         return {"extras": store.list_packages(bot), "installed": installed}
 
@@ -1251,7 +1207,7 @@ def create_app(config: AppConfig) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if not specs:
             raise HTTPException(status_code=400, detail="no package specified")
-        venv = _active_venv(bot)
+        venv = _current_venv(bot)
         email = user.email
 
         def work(emit: Callable[[str], None]) -> bool:
@@ -1285,7 +1241,7 @@ def create_app(config: AppConfig) -> FastAPI:
             spec = packages.validate_spec(str(payload.get("spec", "")))
         except packages.PackageError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        venv = _active_venv(bot)
+        venv = _current_venv(bot)
         email = user.email
 
         def work(emit: Callable[[str], None]) -> bool:
@@ -1585,6 +1541,7 @@ def create_app(config: AppConfig) -> FastAPI:
         status = {
             "bad_path": 400,
             "bad_zone": 400,
+            "protected": 400,
             "read_only": 400,
             "symlink": 400,
             "escape": 400,
@@ -1599,7 +1556,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/bots/{bot_id}/files")
     async def files_list(
-        zone: str = "data",
+        zone: str = "current",
         path: str = "",
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
@@ -1614,7 +1571,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/bots/{bot_id}/files/content")
     async def files_read(
-        zone: str = "data",
+        zone: str = "current",
         path: str = "",
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
@@ -1628,7 +1585,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/bots/{bot_id}/files/download")
     async def files_download(
-        zone: str = "data",
+        zone: str = "current",
         path: str = "",
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
@@ -1670,7 +1627,7 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, str]:
-        zone = body.get("zone", "data")
+        zone = body.get("zone", "current")
         path = body.get("path")
         content = body.get("content")
         if not isinstance(path, str) or not isinstance(content, str):
@@ -1691,7 +1648,7 @@ def create_app(config: AppConfig) -> FastAPI:
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, str]:
-        zone = body.get("zone", "data")
+        zone = body.get("zone", "current")
         try:
             await run_in_threadpool(
                 client.file_mkdir,
@@ -1708,7 +1665,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @app.delete("/api/bots/{bot_id}/files")
     async def files_delete(
-        zone: str = "data",
+        zone: str = "current",
         path: str = "",
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
@@ -1733,7 +1690,7 @@ def create_app(config: AppConfig) -> FastAPI:
             await run_in_threadpool(
                 client.file_rename,
                 stored.bot_id,
-                body.get("zone", "data"),
+                body.get("zone", "current"),
                 body.get("path", ""),
                 body.get("to", ""),
             )

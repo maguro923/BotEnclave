@@ -1,11 +1,16 @@
-"""Deploy pipeline (PLAN sections 2.6, 3.4): fetch, verify, build a
-per-release venv, switch ``current``, garbage-collect old generations.
+"""Deploy pipeline (PLAN sections 2.6, 3.4): fetch, verify, build the
+new state in a staging tree with its own ``.venv``, archive the outgoing
+``current/``, swap the trees, garbage-collect old archives.
 
-The heavy work runs in a worker subprocess (``python -m botmgr.deploy``)
-so a hung clone or pip install cannot stall the manager; the worker
-streams its output to the release's deploy log and reports back through
-a result JSON. The manager side only does bookkeeping: store records,
-the ``current`` symlink, the supervisor's launch config, restarts, GC.
+A bot's live state is the real directory ``current/``; ``releases/``
+holds only archived previous states (files plus a ``packages.txt``
+freeze), which is what makes a rollback possible: a rollback is a
+deploy whose source is an archive. The heavy work runs in a worker
+subprocess (``python -m botmgr.deploy``) so a hung clone or pip install
+cannot stall the manager; the worker streams its output to the state's
+deploy log and reports back through a result JSON. The manager side
+does the bookkeeping and the swap: store records, archiving, the
+supervisor's launch config, restarts, GC.
 """
 
 from __future__ import annotations
@@ -33,6 +38,8 @@ from botmgr.store import ReleaseRecord, StateStore
 from botmgr.supervisor import Supervisor
 
 ENTRY_CANDIDATES = ("main.py", "bot.py", "app.py", "run.py")
+# Archived previous states kept per bot (the current state is separate).
+MAX_ARCHIVES = 5
 MAX_ZIP_MEMBERS = 10_000
 MAX_ZIP_TOTAL_BYTES = 200 * 1024 * 1024
 # Longer than the sum of the worker's stage budgets (clone 600s +
@@ -211,37 +218,60 @@ def _unwrap_single_dir(dest: Path) -> None:
         inner.rmdir()
 
 
+def _copy_archive_tree(source: Path, dest: Path) -> None:
+    """Copy an archived state's files into a build tree. The archive's
+    bookkeeping files (packages.txt, release.json) are not part of the
+    live tree, and bytecode caches are not carried over. Symlinks are
+    recreated as-is: the archive is never executed from, and the build
+    tree is published with the same no-follow rules as any deploy."""
+
+    def ignore(_dir: str, names: list[str]) -> set[str]:
+        skipped = {name for name in names if name == "__pycache__"}
+        if Path(_dir) == source:
+            skipped |= {"packages.txt", "release.json"} & set(names)
+        return skipped
+
+    shutil.copytree(source, dest, symlinks=True, ignore=ignore)
+
+
 def build_release(job: dict[str, object]) -> dict[str, object]:
     root = Path(str(job["root"]))
     bot = str(job["bot"])
     release_id = str(job["release_id"])
     bot_dir = root / "bots" / bot
-    release_dir = bot_dir / "releases" / release_id
-    venv_dir = bot_dir / "venvs" / release_id
+    build_dir = bot_dir / "releases" / f".build-{release_id}"
+    venv_dir = build_dir / ".venv"
     log_path = bot_dir / "releases" / f"{release_id}.deploy.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as log:
         kind = job["kind"]
+        packages_file: Path | None = None
         if kind == "git":
             branch = job.get("branch")
-            fetch_git(str(job["url"]), branch if isinstance(branch, str) else None, release_dir, log)
+            fetch_git(str(job["url"]), branch if isinstance(branch, str) else None, build_dir, log)
         elif kind == "zip":
-            fetch_zip(Path(str(job["zip_path"])), release_dir, log)
-        elif kind == "tree":
-            # A release edit session: the tree was staged by the helper
-            # from the previous release — or empty, for a first release
-            # written by hand (link-free by construction either way) —
-            # and edited through the panel's file operations, which
-            # cannot create links either.
-            tree = Path(str(job["tree_path"]))
-            if not tree.is_dir():
-                raise DeployError(f"edit tree missing: {tree}")
-            shutil.copytree(tree, release_dir)
-            log.write(f"copied edit tree from {tree}\n")
+            fetch_zip(Path(str(job["zip_path"])), build_dir, log)
+        elif kind == "release":
+            # A rollback: the source is an archived state. Its files
+            # are copied and its environment is rebuilt from the
+            # freeze taken when the state was archived.
+            source = bot_dir / "releases" / str(job["source_id"])
+            if not source.is_dir():
+                raise DeployError(f"archived release missing: {source}")
+            _copy_archive_tree(source, build_dir)
+            packages_file = source / "packages.txt"
+            log.write(f"copied archived release from {source}\n")
         else:
             raise DeployError(f"unknown deploy kind: {kind!r}")
-        _unwrap_single_dir(release_dir)
-        entry = detect_entry(release_dir)
+        if kind != "release":
+            _unwrap_single_dir(build_dir)
+        try:
+            entry = detect_entry(build_dir)
+        except DeployError:
+            meta_entry = job.get("entry")
+            if kind != "release" or not isinstance(meta_entry, str) or not meta_entry:
+                raise
+            entry = meta_entry
         log.write(f"entry: {entry}\n")
         # The bot's pinned interpreter (resolved by the manager from
         # the stored version) compiles the entry and builds the venv;
@@ -249,13 +279,36 @@ def build_release(job: dict[str, object]) -> dict[str, object]:
         builder = str(job.get("python_path") or sys.executable)
         # Syntax check in its own process, per PLAN 2.6 step 2.
         _run_logged(
-            [builder, "-m", "py_compile", str(release_dir / entry)],
+            [builder, "-m", "py_compile", str(build_dir / entry)],
             log,
             timeout=60,
         )
         _run_logged([builder, "-m", "venv", str(venv_dir)], log, timeout=300)
         venv_python = venv_dir / "bin" / "python"
-        requirements = release_dir / "requirements.txt"
+        if packages_file is not None:
+            frozen = (
+                packages_file.read_text(encoding="utf-8")
+                if packages_file.is_file()
+                else ""
+            )
+            if frozen.strip():
+                _run_logged(
+                    [
+                        str(venv_python),
+                        "-m",
+                        "pip",
+                        "install",
+                        "--disable-pip-version-check",
+                        "-r",
+                        str(packages_file),
+                    ],
+                    log,
+                    timeout=900,
+                )
+            else:
+                log.write("archived state had no packages; venv left bare\n")
+            return {"release_id": release_id, "entry": entry}
+        requirements = build_dir / "requirements.txt"
         if requirements.is_file():
             _run_logged(
                 [
@@ -375,13 +428,34 @@ class DeployService:
         return result
 
     def _deploy(
-        self, bot: str, job_spec: dict[str, object], *, source_ref: str, restart: bool
+        self,
+        bot: str,
+        job_spec: dict[str, object],
+        *,
+        source_ref: str,
+        restart: bool,
+        state_id: str | None = None,
+        consume_id: str | None = None,
     ) -> DeployResult:
+        """Run one deploy under the bot's deploy lock.
+
+        ``state_id`` is the identity the new state carries (a fresh id
+        for git/zip deploys; the archived state's own id for a
+        rollback, whose record already exists). ``consume_id`` names
+        an archive whose files move into current/ with the swap (the
+        rollback source), so its directory is deleted afterwards."""
         lock = self._lock_for(bot)
         if not lock.acquire(blocking=False):
             raise DeployError(f"a deploy is already in progress for {bot}")
         try:
-            return self._deploy_locked(bot, job_spec, source_ref, restart)
+            return self._deploy_locked(
+                bot,
+                job_spec,
+                source_ref,
+                restart,
+                state_id=state_id or new_release_id(),
+                consume_id=consume_id,
+            )
         finally:
             lock.release()
 
@@ -398,11 +472,19 @@ class DeployService:
                 continue
 
     def _deploy_locked(
-        self, bot: str, job_spec: dict[str, object], source_ref: str, restart: bool
+        self,
+        bot: str,
+        job_spec: dict[str, object],
+        source_ref: str,
+        restart: bool,
+        *,
+        state_id: str,
+        consume_id: str | None,
     ) -> DeployResult:
         self._client.ensure_layout(bot)
-        release_id = new_release_id()
+        release_id = state_id
         bot_dir = self._bot_dir(bot)
+        build_dir = bot_dir / "releases" / f".build-{release_id}"
         tmp_dir = self._root / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         self._sweep_stale_jobs(tmp_dir)
@@ -446,8 +528,7 @@ class DeployService:
                 pass
             proc.wait()
             # A timed-out deploy is a failed deploy: drop its remains.
-            shutil.rmtree(bot_dir / "releases" / release_id, ignore_errors=True)
-            shutil.rmtree(bot_dir / "venvs" / release_id, ignore_errors=True)
+            shutil.rmtree(build_dir, ignore_errors=True)
             raise DeployError("deploy worker timed out") from None
         finally:
             job_path.unlink(missing_ok=True)
@@ -457,44 +538,56 @@ class DeployService:
             result_path.unlink(missing_ok=True)
         if proc.returncode != 0 or not result.get("ok"):
             error = str(result.get("error") or stderr.strip() or "unknown")
-            # A failed release never becomes current; drop its remains.
-            shutil.rmtree(bot_dir / "releases" / release_id, ignore_errors=True)
-            shutil.rmtree(bot_dir / "venvs" / release_id, ignore_errors=True)
+            # A failed build never becomes current; drop its remains.
+            shutil.rmtree(build_dir, ignore_errors=True)
             raise DeployError(f"deploy failed: {error}")
         try:
-            # The worker builds as the manager; handing the trees to
+            # The worker builds as the manager; handing the tree to
             # the bot's group needs root (a non-owner chown is EPERM),
             # so publishing goes through the helper like every other
             # privileged operation.
-            self._client.publish_release(bot, release_id)
+            self._client.publish_current(bot, release_id)
         except Exception as exc:  # noqa: BLE001 - surfaced as a deploy failure
-            shutil.rmtree(bot_dir / "releases" / release_id, ignore_errors=True)
-            shutil.rmtree(bot_dir / "venvs" / release_id, ignore_errors=True)
+            shutil.rmtree(build_dir, ignore_errors=True)
             raise DeployError(f"deploy failed: publish: {exc}") from None
         entry = str(result["entry"])
-        self._store.record_release(bot, release_id, source_ref)
-        state = self._activate(bot, release_id, entry, restart)
+        if consume_id is None:
+            self._store.record_release(bot, release_id, source_ref)
+        state = self._activate(bot, release_id, entry, restart, consume_id=consume_id)
         self._gc(bot)
         return DeployResult(release_id=release_id, entry=entry, state=state)
 
-    def _launch_config(
-        self, bot: str, release_id: str, entry: str
-    ) -> LaunchConfig:
-        """The config a release runs with: the bot's pinned command
-        override when one is set, else the release's venv python."""
+    def _launch_config(self, bot: str, entry: str | None) -> LaunchConfig:
+        """The config the current state runs with: the bot's pinned
+        command override when one is set, else the current tree's venv
+        python on its entry file."""
         bot_dir = self._bot_dir(bot)
         stored = self._store.get_bot(bot)
         override = stored.command_override if stored is not None else None
-        command = expand_command(bot_dir, tuple(override)) if override else (
-            str(bot_dir / "venvs" / release_id / "bin" / "python"),
-            str(bot_dir / "current" / entry),
-        )
-        data_dir = bot_dir / "data"
+        if override:
+            command = expand_command(bot_dir, tuple(override))
+        elif entry is not None:
+            command = (
+                str(bot_dir / "current" / ".venv" / "bin" / "python"),
+                str(bot_dir / "current" / entry),
+            )
+        else:
+            raise DeployError("no entry file and no command override")
+        current_dir = bot_dir / "current"
         return LaunchConfig(
             command=command,
-            cwd=str(data_dir),
-            env={"HOME": str(data_dir)},
+            cwd=str(current_dir),
+            env={"HOME": str(current_dir)},
         )
+
+    def _current_entry(self, bot: str) -> str | None:
+        current = self._bot_dir(bot) / "current"
+        if not current.is_dir():
+            return None
+        try:
+            return detect_entry(current)
+        except DeployError:
+            return None
 
     def command_info(self, bot: str) -> dict[str, object]:
         """Launch commands for the UI: ``effective`` is the expanded
@@ -504,17 +597,13 @@ class DeployService:
         stored = self._store.get_bot(bot)
         override = stored.command_override if stored is not None else None
         bot_dir = self._bot_dir(bot)
+        entry = self._current_entry(bot)
         default: list[str] | None = None
-        entry: str | None = None
-        active = self._store.active_release(bot)
-        if active is not None:
-            release_dir = bot_dir / "releases" / active.release_id
-            if release_dir.is_dir():
-                entry = detect_entry(release_dir)
-                default = [
-                    str(bot_dir / "venvs" / active.release_id / "bin" / "python"),
-                    str(bot_dir / "current" / entry),
-                ]
+        if entry is not None:
+            default = [
+                str(bot_dir / "current" / ".venv" / "bin" / "python"),
+                str(bot_dir / "current" / entry),
+            ]
         if override:
             raw: list[str] = list(override)
         elif default is not None:
@@ -540,34 +629,107 @@ class DeployService:
     def apply_command(self, bot: str) -> None:
         """Re-derive the stored launch config after an override change.
 
-        With an active release the config is rebuilt for it (override
-        or default). Without one there is nothing to re-derive: the
-        next deploy builds the config, honoring the override.
+        The config is rebuilt from the current tree (override or
+        default). A bot whose current tree has no entry file and no
+        override has nothing runnable to derive; its stored config is
+        left alone.
         """
-        active = self._store.active_release(bot)
-        if active is None:
+        stored = self._store.get_bot(bot)
+        override = stored.command_override if stored is not None else None
+        entry = self._current_entry(bot)
+        if entry is None and not override:
             return
-        release_dir = self._bot_dir(bot) / "releases" / active.release_id
-        if not release_dir.is_dir():
-            return
-        entry = detect_entry(release_dir)
-        self._supervisor.set_config(
-            bot, self._launch_config(bot, active.release_id, entry)
-        )
+        self._supervisor.set_config(bot, self._launch_config(bot, entry))
 
-    def _point_at(self, bot: str, release_id: str, entry: str) -> None:
-        """Switch ``current``, the store's active record and the
-        supervisor's launch config to a release (bot already stopped)."""
-        # The bot folder is bot-owned and the manager may only
-        # traverse it, so the symlink swap goes through the helper.
-        self._client.point_current(bot, release_id)
-        self._store.set_active_release(bot, release_id)
-        self._supervisor.set_config(
-            bot, self._launch_config(bot, release_id, entry)
+    def _archive_current(self, bot: str, record: ReleaseRecord) -> None:
+        """Save the outgoing current/ as the archive of its state.
+
+        The freeze is computed here (the venv is manager-owned, so the
+        manager can run its pip); the copy itself goes through the
+        helper, because the tree also holds files the bot created at
+        runtime, which the manager may not be able to read."""
+        bot_dir = self._bot_dir(bot)
+        current = bot_dir / "current"
+        if not current.is_dir():
+            return
+        venv_python = current / ".venv" / "bin" / "python"
+        frozen = ""
+        if venv_python.exists():
+            proc = subprocess.run(
+                [
+                    str(venv_python),
+                    "-m",
+                    "pip",
+                    "freeze",
+                    "--disable-pip-version-check",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+                env=_child_env(),
+            )
+            if proc.returncode != 0:
+                raise DeployError(
+                    "could not freeze the current environment for archiving"
+                )
+            frozen = proc.stdout
+        stored = self._store.get_bot(bot)
+        meta = {
+            "entry": self._current_entry(bot),
+            "source_ref": record.source_ref,
+            "python_version": stored.python_version if stored else None,
+            "created_at": record.created_at,
+        }
+        self._client.archive_current(
+            bot, record.release_id, frozen, json.dumps(meta)
         )
+        # Refresh the record's timestamp: GC keeps the newest
+        # archives, and "newest" for a state that was just archived
+        # means now, not the day it was first deployed — otherwise
+        # the state a rollback just replaced could be collected
+        # before the operator has a chance to roll forward again.
+        self._store.record_release(bot, record.release_id, record.source_ref)
+
+    def _rewrite_venv_prefix(self, bot: str, build_id: str) -> None:
+        """Point the swapped-in venv at its final location.
+
+        The venv was built under releases/.build-<id>/, and its
+        scripts (pip, activate, console entry points) carry that
+        absolute prefix in their shebangs and bodies; after the swap
+        they must name current/.venv. Only small text files are
+        rewritten; the interpreter itself resolves its prefix from
+        its own path at runtime and needs no fix."""
+        bot_dir = self._bot_dir(bot)
+        venv = bot_dir / "current" / ".venv"
+        old = str(bot_dir / "releases" / f".build-{build_id}" / ".venv").encode()
+        new = str(venv).encode()
+        candidates = [venv / "pyvenv.cfg"]
+        bin_dir = venv / "bin"
+        if bin_dir.is_dir():
+            candidates += [p for p in bin_dir.iterdir() if p.is_file()]
+        for path in candidates:
+            if path.is_symlink():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if len(data) > 1_000_000 or old not in data:
+                continue
+            try:
+                path.write_bytes(data.replace(old, new))
+            except OSError:
+                continue
 
     def _activate(
-        self, bot: str, release_id: str, entry: str, restart: bool
+        self,
+        bot: str,
+        release_id: str,
+        entry: str,
+        restart: bool,
+        *,
+        consume_id: str | None = None,
     ) -> str:
         bot_dir = self._bot_dir(bot)
         was_running = self._supervisor.state(bot).value not in (
@@ -576,97 +738,112 @@ class DeployService:
             "secret-pending",
         )
         previous = self._store.active_release(bot)
+        if previous is not None and previous.release_id == release_id:
+            previous = None
         if was_running:
             self._supervisor.stop(bot)
         try:
-            self._point_at(bot, release_id, entry)
-            if was_running and restart:
-                self._supervisor.start(bot)
+            if previous is not None:
+                self._archive_current(bot, previous)
+            # The bot folder is bot-owned and the manager may only
+            # traverse it, so the tree swap goes through the helper.
+            self._client.swap_current(bot, release_id)
         except Exception as exc:
-            if previous is None or previous.release_id == release_id:
-                raise DeployError(f"activation failed: {exc}") from exc
-            # DeployError's contract: a failed deploy leaves the previous
-            # release active. Point everything back and restart it.
-            try:
-                prev_entry = detect_entry(bot_dir / "releases" / previous.release_id)
-                self._point_at(bot, previous.release_id, prev_entry)
-                if was_running and restart:
+            # Nothing has been swapped in (a failed swap restores the
+            # outgoing tree itself), so the previous state is still
+            # live: drop the unused build and restart what was running.
+            shutil.rmtree(
+                bot_dir / "releases" / f".build-{release_id}", ignore_errors=True
+            )
+            if consume_id is None:
+                self._store.delete_release(bot, release_id)
+            if was_running and restart:
+                try:
                     self._supervisor.start(bot)
-            except Exception:  # noqa: BLE001, S110 - report the original failure
-                pass
-            raise DeployError(
-                f"activation failed; previous release restored: {exc}"
-            ) from exc
+                except Exception:  # noqa: BLE001, S110 - report the original failure
+                    pass
+            raise DeployError(f"activation failed: {exc}") from exc
+        self._rewrite_venv_prefix(bot, release_id)
+        if consume_id is not None:
+            # The consumed archive's files now live in current/.
+            shutil.rmtree(bot_dir / "releases" / consume_id, ignore_errors=True)
+        self._store.set_active_release(bot, release_id)
+        self._supervisor.set_config(bot, self._launch_config(bot, entry))
+        if was_running and restart:
+            try:
+                self._supervisor.start(bot)
+            except Exception as exc:
+                # The new state IS current now; only the restart
+                # failed, and the record must stay active to match.
+                raise DeployError(
+                    f"deployed, but the bot could not be restarted: {exc}"
+                ) from exc
         return self._supervisor.state(bot).value
 
-    def deploy_edit(self, bot: str, *, restart: bool = True) -> DeployResult:
-        """Commit the bot's edit session as a new release.
+    def rollback(
+        self, bot: str, release_id: str, *, restart: bool = True
+    ) -> DeployResult:
+        """Roll back to an archived state. The archive's files and its
+        frozen package list rebuild a fresh current/ through the same
+        pipeline as a deploy; the outgoing state is archived in turn,
+        so a rollback can itself be undone."""
+        record = self._store.get_release(bot, release_id)
+        if record is None:
+            raise DeployError(f"unknown release: {release_id}")
+        if record.active:
+            raise DeployError("that release is already current")
+        archive_dir = self._bot_dir(bot) / "releases" / release_id
+        if not archive_dir.is_dir():
+            raise DeployError("archived release files are gone")
+        meta_entry: str | None = None
+        meta_path = archive_dir / "release.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and isinstance(meta.get("entry"), str):
+                    meta_entry = meta["entry"]
+            except (OSError, json.JSONDecodeError):
+                meta_entry = None
+        return self._deploy(
+            bot,
+            {"kind": "release", "source_id": release_id, "entry": meta_entry},
+            source_ref=record.source_ref,
+            restart=restart,
+            state_id=release_id,
+            consume_id=release_id,
+        )
 
-        The session staged a copy of the base release under edit/; the
-        commit is refused when the active release has moved on since
-        editing began, so an edit can never silently build on top of a
-        deploy the operator did not see. A failed commit keeps the
-        session (and its files) so the operator can fix and retry."""
-        base = self._store.edit_session_base(bot)
-        if base is None:
-            raise DeployError("no edit session in progress for this bot")
-        active = self._store.active_release(bot)
-        if base == "":
-            # Scratch session: it began with no release at all, so a
-            # release that appeared in the meantime is just as much a
-            # base change as a moved-on active release.
-            if active is not None:
-                raise DeployError(
-                    "a release was deployed since editing began;"
-                    " discard the edit session and start again"
-                )
-        elif active is None or active.release_id != base:
-            raise DeployError(
-                "the active release changed since editing began;"
-                " discard the edit session and start again"
-            )
-        edit_dir = self._bot_dir(bot) / "edit"
-        if not edit_dir.is_dir():
-            raise DeployError("the edit staging area is missing")
-        job_spec: dict[str, object] = {"kind": "tree", "tree_path": str(edit_dir)}
-        result = self._deploy(bot, job_spec, source_ref="ui-edit", restart=restart)
-        self._store.clear_edit_session(bot)
-        self._client.edit_discard(bot)
-        return result
-
-    def rollback(self, bot: str, *, restart: bool = True) -> DeployResult:
+    def delete_archive(self, bot: str, release_id: str) -> None:
+        """Delete one archived state, files and record. The current
+        state cannot be deleted this way."""
+        record = self._store.get_release(bot, release_id)
+        if record is None:
+            raise DeployError(f"unknown release: {release_id}")
+        if record.active:
+            raise DeployError("the current release cannot be deleted")
         lock = self._lock_for(bot)
         if not lock.acquire(blocking=False):
             raise DeployError(f"a deploy is already in progress for {bot}")
         try:
-            records = self._store.list_releases(bot)
-            target = next((r for r in records if not r.active), None)
-            if target is None:
-                raise DeployError("no previous release to roll back to")
-            release_dir = self._bot_dir(bot) / "releases" / target.release_id
-            if not release_dir.is_dir():
-                raise DeployError("previous release files are gone")
-            entry = detect_entry(release_dir)
-            state = self._activate(bot, target.release_id, entry, restart)
-            return DeployResult(
-                release_id=target.release_id, entry=entry, state=state
+            bot_dir = self._bot_dir(bot)
+            shutil.rmtree(bot_dir / "releases" / release_id, ignore_errors=True)
+            (bot_dir / "releases" / f"{release_id}.deploy.log").unlink(
+                missing_ok=True
             )
+            self._store.delete_release(bot, release_id)
         finally:
             lock.release()
 
     def _gc(self, bot: str) -> None:
-        """Keep the active release and the newest other one (PLAN 2.6)."""
+        """Keep the current state and the newest few archives."""
         bot_dir = self._bot_dir(bot)
         records = self._store.list_releases(bot)
-        # Invariant: the active release first, then the newest others,
-        # capped at two generations in total.
-        ordered = sorted(records, key=lambda r: (not r.active, -r.created_at))
-        keep_set = {r.release_id for r in ordered[:2]}
-        for record in records:
-            if record.release_id in keep_set:
-                continue
+        archives = sorted(
+            (r for r in records if not r.active),
+            key=lambda r: -r.created_at,
+        )
+        for record in archives[MAX_ARCHIVES:]:
             shutil.rmtree(bot_dir / "releases" / record.release_id, ignore_errors=True)
-            shutil.rmtree(bot_dir / "venvs" / record.release_id, ignore_errors=True)
             (bot_dir / "releases" / f"{record.release_id}.deploy.log").unlink(
                 missing_ok=True
             )

@@ -4,8 +4,8 @@ launch configuration exactly once, and then replaces itself with the bot.
 The configuration arrives over a one-shot FIFO (PLAN sections 1.4 and 3.3),
 never via argv, so secrets stay out of /proc/<pid>/cmdline. The shim parses
 the .env payload, drops interpreter-control variables, applies rlimits,
-changes into the bot's data directory, and execs the bot command with exactly
-the configured environment.
+changes into the bot's current directory, and execs the bot command with
+exactly the configured environment.
 """
 
 from __future__ import annotations
@@ -206,13 +206,12 @@ def expand_command(bot_dir: Path, command: tuple[str, ...]) -> tuple[str, ...]:
     a start resolves its effective command (it is idempotent, so the
     second pass changes nothing):
 
-    - a bare ``python3`` / ``python`` names the active release's venv
-      interpreter when one exists (the ``current`` symlink identifies
-      the release), so the natural spelling means "this bot's Python";
+    - a bare ``python3`` / ``python`` names the venv interpreter
+      inside ``current/`` when one exists, so the natural spelling
+      means "this bot's Python";
     - for a Python command, a relative script argument is resolved
-      against data/ first and then against current/ (the active
-      release), so ``main.py`` and ``src/main.py`` work for both
-      hand-placed and deployed bots.
+      against ``current/`` (the bot's live tree), so ``main.py`` and
+      ``src/main.py`` work as written.
 
     Anything else — absolute paths, other command names, arguments
     after the script — passes through untouched."""
@@ -225,12 +224,9 @@ def expand_command(bot_dir: Path, command: tuple[str, ...]) -> tuple[str, ...]:
         "python3",
     )
     if head in ("python3", "python"):
-        current = bot_dir / "current"
-        if current.is_symlink():
-            release_id = Path(os.readlink(current)).name
-            candidate = bot_dir / "venvs" / release_id / "bin" / "python"
-            if candidate.exists():
-                argv[0] = str(candidate)
+        candidate = bot_dir / "current" / ".venv" / "bin" / "python"
+        if candidate.exists():
+            argv[0] = str(candidate)
     if is_python:
         for i in range(1, len(argv)):
             token = argv[i]
@@ -239,11 +235,8 @@ def expand_command(bot_dir: Path, command: tuple[str, ...]) -> tuple[str, ...]:
             if token.startswith("-"):
                 continue
             if not token.startswith("/") and ".." not in Path(token).parts:
-                in_data = bot_dir / "data" / token
                 in_current = bot_dir / "current" / token
-                if in_data.is_file():
-                    argv[i] = str(in_data)
-                elif in_current.is_file():
+                if in_current.is_file():
                     argv[i] = str(in_current)
             break
     return tuple(argv)
@@ -265,11 +258,12 @@ def run(config: LaunchConfig) -> None:
     if config.rlimit_nproc is not None:
         _apply_rlimit(resource.RLIMIT_NPROC, config.rlimit_nproc)
     env = sanitize_env(config.env)
-    # System packages (syspackages.py): the sysroot next to the data
-    # directory is manager-built, so its prefixes are applied here,
-    # after sanitising — user-supplied env can never set them (the
-    # sanitiser strips LD_LIBRARY_PATH), only the sysroot's presence
-    # can. cwd is the bot's data directory, its parent the bot home.
+    # System packages (syspackages.py): the sysroot next to the
+    # current directory is manager-built, so its prefixes are applied
+    # here, after sanitising — user-supplied env can never set them
+    # (the sanitiser strips LD_LIBRARY_PATH), only the sysroot's
+    # presence can. cwd is the bot's current directory, its parent
+    # the bot home.
     env = syspackages.merge_env(env, Path(config.cwd).parent)
     os.execvpe(config.command[0], list(config.command), env)
 

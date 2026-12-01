@@ -63,7 +63,6 @@
     <thead><tr><th>{{ t('bot.release') }}</th><th>{{ t('bot.source') }}</th><th>{{ t('bot.active_col') }}</th><th></th></tr></thead>
     <tbody id="release-rows"></tbody>
   </table>
-  <p><button class="secondary" id="rollback-btn">{{ t('bot.rollback') }}</button></p>
   <pre class="log" id="deploy-log" style="height: 160px;" hidden></pre>
 </div>
 <div class="card">
@@ -144,24 +143,13 @@
 <div data-panel="files" hidden>
 <div class="card">
   <h2>{{ t('bot.files') }}</h2>
-  <div class="notice">
-    <p><strong>{{ t('bot.edit_session_title') }}</strong></p>
-    <p class="muted">{{ t('bot.edit_session_note') }}</p>
-    <p id="edit-session-status" class="muted"></p>
-    <p>
-      <button class="secondary" id="edit-begin">{{ t('bot.edit_release') }}</button>
-      <button id="edit-commit" hidden>{{ t('bot.edit_commit') }}</button>
-      <button class="secondary" id="edit-discard" hidden>{{ t('bot.edit_discard') }}</button>
-      <span id="edit-result"></span>
-    </p>
-  </div>
+  <p class="muted">{{ t('bot.files_note') }}</p>
   <p>
     {{ t('bot.zone') }}
     <select id="file-zone">
-      <option value="data">{{ t('bot.zone_data') }}</option>
+      <option value="current">{{ t('bot.zone_current') }}</option>
       <option value="logs">{{ t('bot.zone_logs') }}</option>
       <option value="releases">{{ t('bot.zone_releases') }}</option>
-      <option value="edit" id="zone-edit-option" hidden>{{ t('bot.zone_edit') }}</option>
     </select>
     {{ t('bot.path') }} <span id="file-path"></span>
     <button class="secondary" id="file-up">{{ t('bot.up') }}</button>
@@ -302,6 +290,36 @@ async function loadReleases() {
       $('deploy-log').textContent = data.log || window.t('bot.empty');
     };
     cell.appendChild(btn);
+    if (!r.active) {
+      const rb = document.createElement('button');
+      rb.className = 'secondary';
+      rb.textContent = window.t('bot.rollback');
+      rb.onclick = async () => {
+        if (!confirm(window.t('bot.rollback_confirm').replace('{id}', r.release_id))) return;
+        showResult($('deploy-result'), window.t('bot.deploying'));
+        const resp = await apiFetch('/api/bots/' + botId + '/rollback', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ release_id: r.release_id }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        showResult($('deploy-result'), resp.ok ? window.t('bot.rolled_back').replace('{id}', data.release_id) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+        loadReleases();
+      };
+      cell.appendChild(document.createTextNode(' '));
+      cell.appendChild(rb);
+      const del = document.createElement('button');
+      del.className = 'secondary';
+      del.textContent = window.t('bot.release_delete');
+      del.onclick = async () => {
+        if (!confirm(window.t('bot.release_delete_confirm').replace('{id}', r.release_id))) return;
+        const resp = await apiFetch('/api/bots/' + botId + '/releases/' + r.release_id, { method: 'DELETE' });
+        const data = await resp.json().catch(() => ({}));
+        showResult($('deploy-result'), resp.ok ? window.t('bot.release_deleted') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+        loadReleases();
+      };
+      cell.appendChild(document.createTextNode(' '));
+      cell.appendChild(del);
+    }
     tr.appendChild(cell);
     tbody.appendChild(tr);
   }
@@ -333,7 +351,7 @@ $('tree-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   // Files picked individually keep their names; a folder pick sends
   // webkitRelativePath values whose first segment (the folder itself)
-  // is stripped, so the folder's contents land in data/ directly.
+  // is stripped, so the folder's contents land in current/ directly.
   let picked = [...$('tree-files').files];
   let stripTop = false;
   if (!picked.length && $('tree-folder').files.length) {
@@ -356,12 +374,6 @@ $('tree-form').addEventListener('submit', async (e) => {
   showResult($('deploy-result'), resp.ok ? window.t('bot.uploaded_tree').replace('{n}', data.files) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
   if (resp.ok) refreshUsageSoon();
 });
-$('rollback-btn').onclick = async () => {
-  const resp = await apiFetch('/api/bots/' + botId + '/rollback', { method: 'POST' });
-  const data = await resp.json().catch(() => ({}));
-  showResult($('deploy-result'), resp.ok ? window.t('bot.rolled_back').replace('{id}', data.release_id) : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
-  loadReleases();
-};
 loadReleases();
 
 // -- launch command ------------------------------------------------------------
@@ -572,7 +584,7 @@ loadWebhook();
 
 // -- files -----------------------------------------------------------------------
 let filePath = '';
-const writableZone = () => ['data', 'edit'].includes($('file-zone').value);
+const writableZone = () => $('file-zone').value === 'current';
 async function loadFiles() {
   const zone = $('file-zone').value;
   $('file-path').textContent = '/' + filePath;
@@ -626,7 +638,7 @@ async function loadFiles() {
 let editor = null;
 let editorDirty = false;
 let editorRel = '';
-let editorZone = 'data';
+let editorZone = 'current';
 function modeFor(name) {
   const ext = (name.split('.').pop() || '').toLowerCase();
   return { py: 'python', yml: 'yaml', yaml: 'yaml', json: 'javascript', js: 'javascript', html: 'htmlmixed', css: 'css', md: 'markdown', sh: 'shell' }[ext] || null;
@@ -739,84 +751,6 @@ $('file-newfile').onclick = async () => {
   loadFiles();
 };
 loadFiles();
-
-// -- release edit session ----------------------------------------------------------
-async function loadEditSession() {
-  const resp = await fetch('/api/bots/' + botId + '/edit-session');
-  const data = await resp.json().catch(() => ({}));
-  const active = !!data.active;
-  $('edit-begin').hidden = active;
-  $('edit-commit').hidden = !active;
-  $('edit-discard').hidden = !active;
-  $('zone-edit-option').hidden = !active;
-  $('edit-session-status').textContent = active
-    ? (data.base_release_id
-        ? window.t('bot.editing_based_on').replace('{id}', data.base_release_id)
-        : window.t('bot.editing_scratch'))
-    : '';
-  if (!active && $('file-zone').value === 'edit') {
-    $('file-zone').value = 'data';
-    filePath = '';
-    loadFiles();
-  }
-  return active;
-}
-$('edit-begin').onclick = async () => {
-  const resp = await apiFetch('/api/bots/' + botId + '/edit-session', { method: 'POST' });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    $('edit-result').className = 'error-text';
-    $('edit-result').textContent = window.t('bot.failed').replace('{detail}', data.detail || resp.status);
-    return;
-  }
-  $('edit-result').textContent = '';
-  await loadEditSession();
-  $('file-zone').value = 'edit';
-  filePath = '';
-  editorDirty = false;
-  $('editor-dirty').hidden = true;
-  $('file-editor').hidden = true;
-  loadFiles();
-};
-$('edit-discard').onclick = async () => {
-  if (!confirm(window.t('bot.edit_discard_confirm'))) return;
-  await apiFetch('/api/bots/' + botId + '/edit-session', { method: 'DELETE' });
-  if ($('file-zone').value === 'edit') $('file-zone').value = 'data';
-  filePath = '';
-  editorDirty = false;
-  $('editor-dirty').hidden = true;
-  $('file-editor').hidden = true;
-  $('edit-result').textContent = '';
-  await loadEditSession();
-  loadFiles();
-};
-$('edit-commit').onclick = async () => {
-  if (editorDirty && editorZone === 'edit') {
-    if (!await saveFile()) return;
-  }
-  $('edit-result').className = 'muted';
-  $('edit-result').textContent = window.t('bot.saving');
-  const resp = await apiFetch('/api/bots/' + botId + '/edit-session/commit', { method: 'POST' });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    $('edit-result').className = 'error-text';
-    $('edit-result').textContent = window.t('bot.failed').replace('{detail}', data.detail || resp.status);
-    return;
-  }
-  $('edit-result').className = 'ok-text';
-  $('edit-result').textContent = '✓ ' + window.t('bot.edit_committed').replace('{id}', data.release_id);
-  if (data.state) {
-    $('state-badge').textContent = data.state;
-    $('state-badge').className = 'badge ' + data.state;
-  }
-  editorDirty = false;
-  $('editor-dirty').hidden = true;
-  $('file-editor').hidden = true;
-  await loadEditSession();
-  loadReleases();
-};
-loadEditSession();
-
 // -- packages ------------------------------------------------------------------------
 // Both package cards run installs as background jobs on the server
 // and poll the install-log endpoint: output streams into a

@@ -130,7 +130,7 @@ with a server-side secret salt stored in `secrets/token-hash.key`
 a database copy alone cannot be used to test candidate tokens against
 the registry.
 
-A dotenv compatibility mode (writing the values to `data/.env` at
+A dotenv compatibility mode (writing the values to `current/.env` at
 start) exists for bots that cannot read environment variables; it is
 off by default and visibly flagged, because it leaves plaintext on
 disk.

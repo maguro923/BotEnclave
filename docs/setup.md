@@ -316,4 +316,4 @@ sudo rm -rf /usr/local/lib/botenclave /srv/botenclave
 ```
 
 Take a backup (§7) before uninstalling if there is any chance you
-will want the bots' `data/` directories back.
+will want the bots' `current/` directories back.

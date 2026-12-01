@@ -47,27 +47,45 @@ class FakeTransport:
         op = request["op"]
         bot = request.get("bot")
         if op == "ensure_layout":
-            for sub in ("releases", "venvs"):
-                (self.root / "bots" / str(bot) / sub).mkdir(
-                    parents=True, exist_ok=True
-                )
-            return {"ok": True, "result": {"ready": True}}
-        if op == "publish_release":
-            self.published.append((str(bot), str(request["release_id"])))
-            return {"ok": True, "result": {"published": request["release_id"]}}
-        if op == "point_current":
-            import os
-
             bot_dir = self.root / "bots" / str(bot)
-            tmp_link = bot_dir / ".current.tmp-test"
-            os.symlink(f"releases/{request['release_id']}", tmp_link)
-            os.replace(tmp_link, bot_dir / "current")
-            return {"ok": True, "result": {"current": request["release_id"]}}
-        if op == "edit_discard":
+            for sub in ("releases", "sysroot", "current"):
+                (bot_dir / sub).mkdir(parents=True, exist_ok=True)
+            (bot_dir / "logs").mkdir(parents=True, exist_ok=True)
+            return {"ok": True, "result": {"ready": True}}
+        if op == "publish_current":
+            self.published.append((str(bot), str(request["build_id"])))
+            return {"ok": True, "result": {"published": request["build_id"]}}
+        if op == "swap_current":
+            import os
             import shutil
 
-            shutil.rmtree(self.root / "bots" / str(bot) / "edit", ignore_errors=True)
-            return {"ok": True, "result": {"discarded": bot}}
+            bot_dir = self.root / "bots" / str(bot)
+            build = bot_dir / "releases" / f".build-{request['build_id']}"
+            current = bot_dir / "current"
+            outgoing = bot_dir / "releases" / ".outgoing-test"
+            if current.exists():
+                os.replace(current, outgoing)
+            os.replace(build, current)
+            shutil.rmtree(outgoing, ignore_errors=True)
+            return {"ok": True, "result": {"current": request["build_id"]}}
+        if op == "archive_current":
+            import shutil
+
+            bot_dir = self.root / "bots" / str(bot)
+            target = bot_dir / "releases" / str(request["release_id"])
+            shutil.rmtree(target, ignore_errors=True)
+
+            def ignore(_dir: str, names: list[str]) -> set[str]:
+                return {n for n in names if n in (".venv", ".env", "__pycache__")}
+
+            shutil.copytree(bot_dir / "current", target, ignore=ignore)
+            (target / "packages.txt").write_text(
+                str(request["packages"]), encoding="utf-8"
+            )
+            (target / "release.json").write_text(
+                str(request["meta"]), encoding="utf-8"
+            )
+            return {"ok": True, "result": {"archived": request["release_id"]}}
         if op == "start_bot":
             self._pid += 1
             return {
@@ -98,10 +116,14 @@ def service(tmp_path: Path) -> tuple[DeployService, StateStore, Supervisor, Path
     store = StateStore(tmp_path / "botmgr.db")
     client = HelperClient(FakeTransport(tmp_path))
     supervisor = Supervisor(HelperBackend(client), store=store)
-    (tmp_path / "bots" / "alpha" / "data").mkdir(parents=True)
+    (tmp_path / "bots" / "alpha" / "current").mkdir(parents=True)
     supervisor.register(
         "alpha",
-        LaunchConfig(("python3", "bot.py"), str(tmp_path / "bots" / "alpha" / "data"), {}),
+        LaunchConfig(
+            ("python3", "bot.py"),
+            str(tmp_path / "bots" / "alpha" / "current"),
+            {},
+        ),
     )
     return DeployService(tmp_path, store, supervisor, client), store, supervisor, tmp_path
 
@@ -113,38 +135,103 @@ def test_zip_deploy_pipeline_and_rollback(
     zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
     result = deploy.deploy_zip("alpha", zip1, "v1.zip")
     bot_dir = root / "bots" / "alpha"
-    assert (bot_dir / "current").resolve() == (
-        bot_dir / "releases" / result.release_id
-    ).resolve()
+    current = bot_dir / "current"
+    assert current.is_dir() and not current.is_symlink()
+    assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY
     active = store.active_release("alpha")
     assert active is not None and active.release_id == result.release_id
     config = store.get_bot("alpha").config  # type: ignore[union-attr]
-    assert config.command[0].endswith(f"venvs/{result.release_id}/bin/python")
+    assert config.command[0].endswith("current/.venv/bin/python")
     assert config.command[1].endswith("current/bot.py")
-    assert (bot_dir / "venvs" / result.release_id / "bin" / "python").exists()
+    assert (current / ".venv" / "bin" / "python").exists()
 
     zip2 = make_zip(root / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
     second = deploy.deploy_zip("alpha", zip2, "v2.zip")
     assert second.release_id != result.release_id
-    rolled = deploy.rollback("alpha")
+    assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
+    # The outgoing state was archived with its environment freeze.
+    archive = bot_dir / "releases" / result.release_id
+    assert (archive / "bot.py").read_text(encoding="utf-8") == BOT_PY
+    assert (archive / "packages.txt").exists()
+    assert (archive / "release.json").exists()
+    assert not (archive / ".venv").exists()
+
+    rolled = deploy.rollback("alpha", result.release_id)
     assert rolled.release_id == result.release_id
     assert store.active_release("alpha").release_id == result.release_id  # type: ignore[union-attr]
+    assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY
+    # The consumed archive is gone; the state it replaced was archived
+    # in turn, so the rollback can itself be undone.
+    assert not archive.exists()
+    assert (bot_dir / "releases" / second.release_id / "bot.py").exists()
+    forward = deploy.rollback("alpha", second.release_id)
+    assert forward.release_id == second.release_id
+    assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
 
 
-def test_gc_keeps_active_and_previous(
+def test_gc_keeps_active_and_five_archives(
     service: tuple[DeployService, StateStore, Supervisor, Path],
 ) -> None:
     deploy, store, _supervisor, root = service
     ids = []
-    for i in range(3):
+    for i in range(7):
         zip_path = make_zip(root / f"v{i}.zip", {"bot.py": BOT_PY})
         ids.append(deploy.deploy_zip("alpha", zip_path, f"v{i}.zip").release_id)
     records = store.list_releases("alpha")
-    assert [r.release_id for r in records] == [ids[2], ids[1]]
+    assert [r.release_id for r in records] == [
+        ids[6], ids[5], ids[4], ids[3], ids[2], ids[1],
+    ]
     bot_dir = root / "bots" / "alpha"
     assert not (bot_dir / "releases" / ids[0]).exists()
-    assert not (bot_dir / "venvs" / ids[0]).exists()
     assert (bot_dir / "releases" / ids[1]).exists()
+
+
+def test_rollback_and_delete_archive_validation(
+    service: tuple[DeployService, StateStore, Supervisor, Path],
+) -> None:
+    deploy, store, _supervisor, root = service
+    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
+    first = deploy.deploy_zip("alpha", zip1, "v1.zip")
+    zip2 = make_zip(root / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
+    second = deploy.deploy_zip("alpha", zip2, "v2.zip")
+    bot_dir = root / "bots" / "alpha"
+    # The active state is not a rollback target or deletable.
+    with pytest.raises(DeployError):
+        deploy.rollback("alpha", second.release_id)
+    with pytest.raises(DeployError):
+        deploy.delete_archive("alpha", second.release_id)
+    # Unknown ids are refused both ways.
+    with pytest.raises(DeployError):
+        deploy.rollback("alpha", "20260101T000000-dead")
+    with pytest.raises(DeployError):
+        deploy.delete_archive("alpha", "20260101T000000-dead")
+    # Deleting an archive removes its files and its record.
+    deploy.delete_archive("alpha", first.release_id)
+    assert not (bot_dir / "releases" / first.release_id).exists()
+    assert store.get_release("alpha", first.release_id) is None
+    assert store.active_release("alpha").release_id == second.release_id  # type: ignore[union-attr]
+
+
+def test_manual_files_in_current_are_archived_on_deploy(
+    service: tuple[DeployService, StateStore, Supervisor, Path],
+) -> None:
+    deploy, store, _supervisor, root = service
+    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
+    first = deploy.deploy_zip("alpha", zip1, "v1.zip")
+    bot_dir = root / "bots" / "alpha"
+    # Files written straight into current/ (panel edits, runtime
+    # state) belong to the live state and are archived with it.
+    (bot_dir / "current" / "config.yml").write_text(
+        "key: value\n", encoding="utf-8"
+    )
+    (bot_dir / "current" / ".env").write_text("TOKEN=plain\n", encoding="utf-8")
+    zip2 = make_zip(root / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
+    deploy.deploy_zip("alpha", zip2, "v2.zip")
+    archive = bot_dir / "releases" / first.release_id
+    assert (archive / "config.yml").read_text(encoding="utf-8") == "key: value\n"
+    # ...except plaintext secrets, which are never archived.
+    assert not (archive / ".env").exists()
+    assert store.active_release("alpha") is not None
 
 
 def test_hostile_zips_rejected(
@@ -236,9 +323,7 @@ def test_git_deploy_via_daemon(
         daemon.terminate()
     active = store.active_release("alpha")
     assert active is not None and active.release_id == result.release_id
-    deployed = (
-        root / "bots" / "alpha" / "releases" / result.release_id / "bot.py"
-    )
+    deployed = root / "bots" / "alpha" / "current" / "bot.py"
     assert deployed.read_text(encoding="utf-8") == BOT_PY
 
 
@@ -255,51 +340,47 @@ def _patch_helperd_gid(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _release_tree(root: Path, bot: str, release_id: str) -> tuple[Path, Path]:
-    release = root / "bots" / bot / "releases" / release_id
-    venv = root / "bots" / bot / "venvs" / release_id
-    (release / "bin").mkdir(parents=True)
-    (venv / "bin").mkdir(parents=True)
-    return release, venv
+def _build_tree(root: Path, bot: str, build_id: str) -> Path:
+    build = root / "bots" / bot / "releases" / f".build-{build_id}"
+    (build / ".venv" / "bin").mkdir(parents=True)
+    return build
 
 
-def test_publish_release_group_access(
+def test_publish_current_group_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from botmgr.helperd import SystemExecutor
 
-    release_id = "20261127T000000-ab12"
-    release, venv = _release_tree(tmp_path, "alpha", release_id)
-    script = release / "bin" / "python"
+    build_id = "20261127T000000-ab12"
+    build = _build_tree(tmp_path, "alpha", build_id)
+    script = build / ".venv" / "bin" / "python"
     script.write_text("#!/bin/sh\n", encoding="utf-8")
     script.chmod(0o700)
-    plain = release / "bot.py"
+    plain = build / "bot.py"
     plain.write_text("x", encoding="utf-8")
     plain.chmod(0o600)
-    venv_lib = venv / "lib.py"
-    venv_lib.write_text("x", encoding="utf-8")
-    venv_lib.chmod(0o644)
     _patch_helperd_gid(monkeypatch)
-    SystemExecutor(tmp_path).publish_release("alpha", release_id)
-    assert release.stat().st_mode & 0o777 == 0o750
-    assert script.stat().st_mode & 0o777 == 0o750  # executables stay executable
-    assert plain.stat().st_mode & 0o777 == 0o640
-    assert venv_lib.stat().st_mode & 0o777 == 0o640
+    SystemExecutor(tmp_path).publish_current("alpha", build_id)
+    # current/ is manager-owned with the bot's group: both sides read
+    # and write, executables stay executable.
+    assert build.stat().st_mode & 0o777 == 0o770
+    assert script.stat().st_mode & 0o777 == 0o770
+    assert plain.stat().st_mode & 0o777 == 0o660
 
 
-def test_publish_release_never_follows_symlinks(
+def test_publish_current_never_follows_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from botmgr.helperd import SystemExecutor
 
-    release_id = "20261127T000000-ab12"
-    release, _venv = _release_tree(tmp_path, "alpha", release_id)
+    build_id = "20261127T000000-ab12"
+    build = _build_tree(tmp_path, "alpha", build_id)
     outside = tmp_path / "interpreter"
     outside.write_text("#!/bin/sh\n", encoding="utf-8")
     outside.chmod(0o644)
-    (release / "bin" / "python").symlink_to(outside)  # like a venv's python
+    (build / ".venv" / "bin" / "python").symlink_to(outside)  # like a venv's python
     _patch_helperd_gid(monkeypatch)
-    SystemExecutor(tmp_path).publish_release("alpha", release_id)
+    SystemExecutor(tmp_path).publish_current("alpha", build_id)
     assert outside.stat().st_mode & 0o777 == 0o644
 
 
@@ -340,7 +421,7 @@ def test_fetch_git_rewrites_credentialed_remote(tmp_path: Path) -> None:
     assert all("SECRET" not in part for c in set_url for part in c)
 
 
-def test_activate_failure_restores_previous_release(
+def test_activate_failure_keeps_the_new_state_current(
     service: tuple[DeployService, StateStore, Supervisor, Path],
     tmp_path: Path,
 ) -> None:
@@ -355,12 +436,16 @@ def test_activate_failure_restores_previous_release(
 
     supervisor.start = boom  # type: ignore[method-assign]
     zip2 = make_zip(tmp_path / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
-    with pytest.raises(DeployError, match="previous release restored"):
+    with pytest.raises(DeployError, match="could not be restarted"):
         deploy.deploy_zip("alpha", zip2, "v2.zip")
+    # The swap already happened, so the new state stays current and
+    # its record stays active; the previous state is archived and a
+    # rollback remains possible.
     active = store.active_release("alpha")
-    assert active is not None and active.release_id == first.release_id
+    assert active is not None and active.release_id != first.release_id
     current = root / "bots" / "alpha" / "current"
-    assert current.resolve().name == first.release_id
+    assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
+    assert (root / "bots" / "alpha" / "releases" / first.release_id).is_dir()
 
 
 def test_worker_timeout_kills_tree_and_cleans_up(
@@ -387,8 +472,9 @@ def test_worker_timeout_kills_tree_and_cleans_up(
                 Path(str(self._job["root"])) / "bots" / str(self._job["bot"])
             )
             rid = str(self._job["release_id"])
-            (bot_dir / "releases" / rid).mkdir(parents=True, exist_ok=True)
-            (bot_dir / "venvs" / rid).mkdir(parents=True, exist_ok=True)
+            (bot_dir / "releases" / f".build-{rid}").mkdir(
+                parents=True, exist_ok=True
+            )
             raise sp.TimeoutExpired(cmd="worker", timeout=timeout or 0)
 
         def wait(self) -> int:
@@ -409,7 +495,6 @@ def test_worker_timeout_kills_tree_and_cleans_up(
         assert sleeper.poll() is not None  # the whole tree was killed
         bot_dir = root / "bots" / "alpha"
         assert list((bot_dir / "releases").iterdir()) == []
-        assert list((bot_dir / "venvs").iterdir()) == []
     finally:
         if sleeper.poll() is None:
             sleeper.kill()
@@ -436,54 +521,6 @@ def test_stale_job_files_are_swept_on_deploy(
     assert fresh.exists()
 
 
-def test_deploy_edit_commit_creates_new_release_and_keeps_rollback(
-    service: tuple[DeployService, StateStore, Supervisor, Path],
-) -> None:
-    import shutil
-
-    deploy, store, _supervisor, root = service
-    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
-    first = deploy.deploy_zip("alpha", zip1, "v1.zip")
-    bot_dir = root / "bots" / "alpha"
-    # Stage an edit of the active release, as the helper's edit_begin
-    # would, changing two files before the commit.
-    edit_dir = bot_dir / "edit"
-    shutil.copytree(bot_dir / "releases" / first.release_id, edit_dir)
-    (edit_dir / "bot.py").write_text(BOT_PY + "# edited\n", encoding="utf-8")
-    (edit_dir / "config.yml").write_text("key: value\n", encoding="utf-8")
-    store.start_edit_session("alpha", first.release_id)
-    result = deploy.deploy_edit("alpha")
-    assert result.release_id != first.release_id
-    new_tree = bot_dir / "releases" / result.release_id
-    assert (new_tree / "config.yml").read_text(encoding="utf-8") == "key: value\n"
-    assert "# edited" in (new_tree / "bot.py").read_text(encoding="utf-8")
-    active = store.active_release("alpha")
-    assert active is not None and active.release_id == result.release_id
-    assert store.edit_session_base("alpha") is None
-    assert not edit_dir.exists()
-    # The pre-edit release survived untouched: rollback returns to it.
-    back = deploy.rollback("alpha")
-    assert back.release_id == first.release_id
-
-
-def test_deploy_edit_refuses_a_stale_base(
-    service: tuple[DeployService, StateStore, Supervisor, Path],
-) -> None:
-    import shutil
-
-    deploy, store, _supervisor, root = service
-    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
-    first = deploy.deploy_zip("alpha", zip1, "v1.zip")
-    bot_dir = root / "bots" / "alpha"
-    edit_dir = bot_dir / "edit"
-    shutil.copytree(bot_dir / "releases" / first.release_id, edit_dir)
-    # The session claims a base that is not the active release.
-    store.start_edit_session("alpha", "20260101T000000-dead")
-    with pytest.raises(DeployError):
-        deploy.deploy_edit("alpha")
-    # A refused commit keeps the session and its files for a retry.
-    assert store.edit_session_base("alpha") == "20260101T000000-dead"
-    assert edit_dir.exists()
 
 
 def test_run_logged_children_do_not_inherit_pythonpath(
@@ -513,39 +550,6 @@ def test_run_logged_children_do_not_inherit_pythonpath(
     assert "PYTHONPATH" not in env
 
 
-def test_deploy_edit_from_scratch_creates_the_first_release(
-    service: tuple[DeployService, StateStore, Supervisor, Path],
-) -> None:
-    deploy, store, _supervisor, root = service
-    bot_dir = root / "bots" / "alpha"
-    edit_dir = bot_dir / "edit"
-    edit_dir.mkdir(parents=True)
-    (edit_dir / "bot.py").write_text(BOT_PY, encoding="utf-8")
-    store.start_edit_session("alpha", "")
-    result = deploy.deploy_edit("alpha")
-    active = store.active_release("alpha")
-    assert active is not None and active.release_id == result.release_id
-    assert (bot_dir / "releases" / result.release_id / "bot.py").exists()
-    assert store.edit_session_base("alpha") is None
-    assert not edit_dir.exists()
-
-
-def test_deploy_edit_scratch_refuses_when_a_release_appeared(
-    service: tuple[DeployService, StateStore, Supervisor, Path],
-) -> None:
-    deploy, store, _supervisor, root = service
-    bot_dir = root / "bots" / "alpha"
-    edit_dir = bot_dir / "edit"
-    edit_dir.mkdir(parents=True)
-    (edit_dir / "bot.py").write_text(BOT_PY, encoding="utf-8")
-    store.start_edit_session("alpha", "")
-    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
-    deploy.deploy_zip("alpha", zip1, "v1.zip")
-    with pytest.raises(DeployError, match="since editing began"):
-        deploy.deploy_edit("alpha")
-    # The refused commit keeps the session and its files.
-    assert store.edit_session_base("alpha") == ""
-    assert (edit_dir / "bot.py").exists()
 
 
 def test_build_release_uses_the_pinned_interpreter(
@@ -559,23 +563,26 @@ def test_build_release_uses_the_pinned_interpreter(
         calls.append(argv)
 
     monkeypatch.setattr(deploy_mod, "_run_logged", fake_run)
-    tree = tmp_path / "tree"
-    tree.mkdir()
-    (tree / "bot.py").write_text("print('hi')\n", encoding="utf-8")
+    zip_path = make_zip(
+        tmp_path / "src.zip", {"bot.py": "print('hi')\n"}
+    )
     job: dict[str, object] = {
         "root": str(tmp_path),
         "bot": "alpha",
         "release_id": "r1",
-        "kind": "tree",
-        "tree_path": str(tree),
+        "kind": "zip",
+        "zip_path": str(zip_path),
         "extra_packages": [],
         "python_path": "/opt/pythons/python3.13",
     }
     result = deploy_mod.build_release(job)
     assert result["entry"] == "bot.py"
+    build_venv = (
+        tmp_path / "bots" / "alpha" / "releases" / ".build-r1" / ".venv"
+    )
     assert calls[0][0] == "/opt/pythons/python3.13"  # py_compile
     assert calls[1][0] == "/opt/pythons/python3.13"  # venv creation
-    assert calls[1][1:] == ["-m", "venv", str(tmp_path / "bots" / "alpha" / "venvs" / "r1")]
+    assert calls[1][1:] == ["-m", "venv", str(build_venv)]
 
     calls.clear()
     job2 = dict(job)

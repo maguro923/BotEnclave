@@ -55,8 +55,7 @@ class FakeHelper:
         result: dict[str, Any] = {}
         if op == "create_user":
             self.users.add(bot)
-            for sub in ("data", "logs", "releases", "venvs"):
-                (self._bot_root(bot) / sub).mkdir(parents=True, exist_ok=True)
+            (self._bot_root(bot) / "logs").mkdir(parents=True, exist_ok=True)
             result = {"user": f"bm-{bot}"}
         elif op == "delete_user":
             self.users.discard(bot)
@@ -86,31 +85,37 @@ class FakeHelper:
                 ]
             result = {"keys": keys}
         elif op == "ensure_layout":
-            for sub in ("releases", "venvs"):
+            for sub in ("releases", "sysroot", "current"):
                 (self._bot_root(bot) / sub).mkdir(parents=True, exist_ok=True)
             result = {"ready": True}
-        elif op == "publish_release":
-            result = {"published": request["release_id"]}
-        elif op == "point_current":
-            link = self._bot_root(bot) / "current"
-            link.unlink(missing_ok=True)
-            os.symlink(f"releases/{request['release_id']}", link)
-            result = {"current": request["release_id"]}
-        elif op == "edit_begin":
+        elif op == "publish_current":
+            result = {"published": request["build_id"]}
+        elif op == "swap_current":
             bot_root = self._bot_root(bot)
-            target = bot_root / "edit"
-            shutil.rmtree(target, ignore_errors=True)
+            build = bot_root / "releases" / f".build-{request['build_id']}"
             current = bot_root / "current"
-            if current.is_symlink():
-                base = Path(os.readlink(current)).name
-                shutil.copytree(bot_root / "releases" / base, target)
-            else:
-                base = ""
-                target.mkdir(parents=True)
-            result = {"base_release_id": base}
-        elif op == "edit_discard":
-            shutil.rmtree(self._bot_root(bot) / "edit", ignore_errors=True)
-            result = {"discarded": bot}
+            outgoing = bot_root / "releases" / ".outgoing-test"
+            if current.exists():
+                os.replace(current, outgoing)
+            os.replace(build, current)
+            shutil.rmtree(outgoing, ignore_errors=True)
+            result = {"current": request["build_id"]}
+        elif op == "archive_current":
+            bot_root = self._bot_root(bot)
+            target = bot_root / "releases" / str(request["release_id"])
+            shutil.rmtree(target, ignore_errors=True)
+
+            def ignore(_dir: str, names: list[str]) -> set[str]:
+                return {n for n in names if n in (".venv", ".env", "__pycache__")}
+
+            shutil.copytree(bot_root / "current", target, ignore=ignore)
+            (target / "packages.txt").write_text(
+                str(request["packages"]), encoding="utf-8"
+            )
+            (target / "release.json").write_text(
+                str(request["meta"]), encoding="utf-8"
+            )
+            result = {"archived": request["release_id"]}
         elif op == "start_bot":
             self.launches[bot] = request["launch"]
             self._pid += 1
@@ -145,7 +150,7 @@ class FakeHelper:
             result = {"shell": True}
         elif op == "shell_run":
             rel = str(request["path"])
-            target = self._bot_root(bot) / "data" / rel
+            target = self._bot_root(bot) / "current" / rel
             if not target.is_file():
                 return {
                     "ok": False,
@@ -156,7 +161,7 @@ class FakeHelper:
             result = {"command": f"bash {rel}"}
         elif op == "install_tree":
             src = Path(str(request["source"]))
-            dest = self._bot_root(bot) / "data"
+            dest = self._bot_root(bot) / "current"
             dest.mkdir(parents=True, exist_ok=True)
             count = 0
             total = 0
@@ -878,13 +883,13 @@ def test_files_api_and_confinement(
 
     resp = guest_a.put(
         "/api/bots/alpha/files/content",
-        json={"zone": "data", "path": "config.json", "content": '{"a": 1}'},
+        json={"zone": "current", "path": "config.json", "content": '{"a": 1}'},
     )
     assert resp.status_code == 200, resp.text
-    listing = guest_a.get("/api/bots/alpha/files?zone=data&path=").json()
+    listing = guest_a.get("/api/bots/alpha/files?zone=current&path=").json()
     assert any(e["name"] == "config.json" for e in listing["entries"])
     content = guest_a.get(
-        "/api/bots/alpha/files/content?zone=data&path=config.json"
+        "/api/bots/alpha/files/content?zone=current&path=config.json"
     ).json()
     assert content["content"] == '{"a": 1}'
     # Read-only zones refuse writes through the API as well.
@@ -894,19 +899,19 @@ def test_files_api_and_confinement(
     )
     assert resp.status_code == 400
     # Traversal and planted symlinks are refused.
-    resp = guest_a.get("/api/bots/alpha/files/content?zone=data&path=../secret")
+    resp = guest_a.get("/api/bots/alpha/files/content?zone=current&path=../secret")
     assert resp.status_code == 400
     outside = root / "outside.txt"
     outside.write_text("nope", encoding="utf-8")
-    (root / "bots" / "alpha" / "data" / "esc").symlink_to(outside)
-    resp = guest_a.get("/api/bots/alpha/files/content?zone=data&path=esc")
+    (root / "bots" / "alpha" / "current" / "esc").symlink_to(outside)
+    resp = guest_a.get("/api/bots/alpha/files/content?zone=current&path=esc")
     assert resp.status_code == 400
     # IDOR: another guest gets 404 everywhere in the file API.
-    assert guest_b.get("/api/bots/alpha/files?zone=data&path=").status_code == 404
+    assert guest_b.get("/api/bots/alpha/files?zone=current&path=").status_code == 404
     assert (
         guest_b.put(
             "/api/bots/alpha/files/content",
-            json={"zone": "data", "path": "x", "content": "y"},
+            json={"zone": "current", "path": "x", "content": "y"},
         ).status_code
         == 404
     )
@@ -996,12 +1001,12 @@ def test_download_with_non_ascii_filename(env: tuple[TestClient, FakeHelper, Pat
     create_bot(admin, "alpha")
     resp = admin.put(
         "/api/bots/alpha/files/content",
-        json={"zone": "data", "path": "レポート.txt", "content": "hello"},
+        json={"zone": "current", "path": "レポート.txt", "content": "hello"},
     )
     assert resp.status_code == 200, resp.text
     resp = admin.get(
         "/api/bots/alpha/files/download",
-        params={"zone": "data", "path": "レポート.txt"},
+        params={"zone": "current", "path": "レポート.txt"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.content == b"hello"
@@ -1174,104 +1179,75 @@ def test_pages_wire_complete_delete_and_live_state_badge(
     assert "state-badge" in detail.text
 
 
-def test_edit_session_commit_creates_a_new_release(
+
+
+
+def test_edit_session_routes_are_gone(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:
+    # Files are edited in current/ directly now; the staging-area
+    # API no longer exists.
     client, _fake, root = env
     admin = setup_admin(client, root)
     create_bot(admin, "alpha")
-    store = StateStore(root / "botmgr.db")
-    release_id = "20261127T010203-ab12"
-    release_dir = root / "bots" / "alpha" / "releases" / release_id
-    release_dir.mkdir(parents=True)
-    (release_dir / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (release_dir / "config.yml").write_text("key: 1\n", encoding="utf-8")
-    store.record_release("alpha", release_id, "zip upload")
-    store.set_active_release("alpha", release_id)
-    os.symlink(f"releases/{release_id}", root / "bots" / "alpha" / "current")
-
-    status = admin.get("/api/bots/alpha/edit-session")
-    assert status.json() == {"active": False, "base_release_id": None}
-    begun = admin.post("/api/bots/alpha/edit-session")
-    assert begun.status_code == 200, begun.text
-    assert begun.json()["base_release_id"] == release_id
-
-    # Both files are edited first; nothing is live yet.
-    for path, content in (
-        ("main.py", "VALUE = 2\n"),
-        ("config.yml", "key: 2\n"),
-    ):
-        resp = admin.put(
-            "/api/bots/alpha/files/content",
-            json={"zone": "edit", "path": path, "content": content},
-        )
-        assert resp.status_code == 200, resp.text
-    assert (release_dir / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-
-    committed = admin.post("/api/bots/alpha/edit-session/commit")
-    assert committed.status_code == 200, committed.text
-    new_id = committed.json()["release_id"]
-    assert new_id != release_id
-    new_tree = root / "bots" / "alpha" / "releases" / new_id
-    assert (new_tree / "main.py").read_text(encoding="utf-8") == "VALUE = 2\n"
-    assert (new_tree / "config.yml").read_text(encoding="utf-8") == "key: 2\n"
-    # The session is over, the staging area is gone, and the previous
-    # release is untouched so a rollback can return to it.
-    assert admin.get("/api/bots/alpha/edit-session").json()["active"] is False
-    assert not (root / "bots" / "alpha" / "edit").exists()
-    assert (release_dir / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert store.active_release("alpha").release_id == new_id  # type: ignore[union-attr]
-
-
-def test_edit_session_from_scratch_creates_the_first_release(
-    env: tuple[TestClient, FakeHelper, Path],
-) -> None:
-    client, _fake, root = env
-    admin = setup_admin(client, root)
-    create_bot(admin, "alpha")
-
-    # A brand-new bot has no release to copy: the session starts empty.
-    begun = admin.post("/api/bots/alpha/edit-session")
-    assert begun.status_code == 200, begun.text
-    assert begun.json()["base_release_id"] == ""
-    status = admin.get("/api/bots/alpha/edit-session")
-    assert status.json() == {"active": True, "base_release_id": ""}
-
+    assert admin.get("/api/bots/alpha/edit-session").status_code == 404
+    assert admin.post("/api/bots/alpha/edit-session").status_code == 404
+    assert admin.delete("/api/bots/alpha/edit-session").status_code == 404
     resp = admin.put(
         "/api/bots/alpha/files/content",
-        json={"zone": "edit", "path": "main.py", "content": "VALUE = 1\n"},
+        json={"zone": "edit", "path": "main.py", "content": "x"},
+    )
+    assert resp.status_code == 400
+    # A write to current/ is live immediately.
+    resp = admin.put(
+        "/api/bots/alpha/files/content",
+        json={"zone": "current", "path": "main.py", "content": "VALUE = 1\n"},
     )
     assert resp.status_code == 200, resp.text
-
-    committed = admin.post("/api/bots/alpha/edit-session/commit")
-    assert committed.status_code == 200, committed.text
-    new_id = committed.json()["release_id"]
-    new_tree = root / "bots" / "alpha" / "releases" / new_id
-    assert (new_tree / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert admin.get("/api/bots/alpha/edit-session").json()["active"] is False
+    live = root / "bots" / "alpha" / "current" / "main.py"
+    assert live.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
-def test_edit_session_discard_drops_the_staging_area(
+def test_rollback_and_release_delete_api(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:
     client, _fake, root = env
     admin = setup_admin(client, root)
     create_bot(admin, "alpha")
     store = StateStore(root / "botmgr.db")
-    release_id = "20261127T010203-ab12"
-    release_dir = root / "bots" / "alpha" / "releases" / release_id
-    release_dir.mkdir(parents=True)
-    (release_dir / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
-    store.record_release("alpha", release_id, "zip upload")
-    store.set_active_release("alpha", release_id)
-    os.symlink(f"releases/{release_id}", root / "bots" / "alpha" / "current")
-    assert admin.post("/api/bots/alpha/edit-session").status_code == 200
-    assert (root / "bots" / "alpha" / "edit" / "main.py").exists()
-    assert admin.delete("/api/bots/alpha/edit-session").status_code == 200
-    assert not (root / "bots" / "alpha" / "edit").exists()
-    assert admin.get("/api/bots/alpha/edit-session").json()["active"] is False
-    # Committing without a session is a clear error, not a silent no-op.
-    assert admin.post("/api/bots/alpha/edit-session/commit").status_code == 400
+    first = "20261127T010203-ab12"
+    second = "20261127T020304-cd34"
+    bot_dir = root / "bots" / "alpha"
+    current = bot_dir / "current"
+    (current / "bot.py").write_text("VALUE = 2\n", encoding="utf-8")
+    archive = bot_dir / "releases" / first
+    archive.mkdir(parents=True)
+    (archive / "bot.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (archive / "packages.txt").write_text("", encoding="utf-8")
+    (archive / "release.json").write_text(
+        '{"entry": "bot.py"}', encoding="utf-8"
+    )
+    store.record_release("alpha", first, "zip upload")
+    store.record_release("alpha", second, "zip upload")
+    store.set_active_release("alpha", second)
+
+    # Rollback requires naming the target archive.
+    resp = admin.post("/api/bots/alpha/rollback", json={})
+    assert resp.status_code == 400
+    resp = admin.post("/api/bots/alpha/rollback", json={"release_id": first})
+    assert resp.status_code == 200, resp.text
+    assert (current / "bot.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    active = store.active_release("alpha")
+    assert active is not None and active.release_id == first
+    # The consumed archive is gone; the replaced state was archived.
+    assert not archive.exists()
+    assert (bot_dir / "releases" / second / "bot.py").exists()
+    # Archives can be deleted one by one; the active state cannot.
+    resp = admin.delete(f"/api/bots/alpha/releases/{second}")
+    assert resp.status_code == 200, resp.text
+    assert store.get_release("alpha", second) is None
+    resp = admin.delete(f"/api/bots/alpha/releases/{first}")
+    assert resp.status_code == 400
 
 
 def test_packages_endpoints_record_extras(
@@ -1286,6 +1262,9 @@ def test_packages_endpoints_record_extras(
     store = StateStore(root / "botmgr.db")
     store.record_release("alpha", "20261127T010203-ab12", "zip upload")
     store.set_active_release("alpha", "20261127T010203-ab12")
+    venv_python = root / "bots" / "alpha" / "current" / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True, exist_ok=True)
+    venv_python.write_text("", encoding="utf-8")
     monkeypatch.setattr(
         packages, "install", lambda venv, spec, emit=None: (True, "installed ok")
     )
@@ -1342,6 +1321,9 @@ def test_packages_install_accepts_a_batch(
     store = StateStore(root / "botmgr.db")
     store.record_release("alpha", "20261127T010203-ab12", "zip upload")
     store.set_active_release("alpha", "20261127T010203-ab12")
+    venv_python = root / "bots" / "alpha" / "current" / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True, exist_ok=True)
+    venv_python.write_text("", encoding="utf-8")
     installed: list[str] = []
 
     def fake_install(venv: Path, spec: str, emit=None) -> tuple[bool, str]:
@@ -1457,9 +1439,8 @@ def test_command_override_endpoints(
     create_bot(admin, "alpha")
     store = StateStore(root / "botmgr.db")
     release_id = "20261127T010203-ab12"
-    release_dir = root / "bots" / "alpha" / "releases" / release_id
-    release_dir.mkdir(parents=True)
-    (release_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    current = root / "bots" / "alpha" / "current"
+    (current / "main.py").write_text("print('hi')\n", encoding="utf-8")
     store.record_release("alpha", release_id, "zip upload")
     store.set_active_release("alpha", release_id)
 
@@ -1474,16 +1455,19 @@ def test_command_override_endpoints(
         json={"command": 'python3 main.py --name "my bot"'},
     )
     assert saved.status_code == 200, saved.text
+    # The override is stored as written; the effective form expands
+    # the script into current/ (no venv exists in this fixture, so
+    # the interpreter spelling stays as written).
     assert saved.json()["effective"] == [
         "python3",
-        "main.py",
+        str(current / "main.py"),
         "--name",
         "my bot",
     ]
     stored = store.get_bot("alpha")
     assert stored is not None
     assert stored.command_override == ("python3", "main.py", "--name", "my bot")
-    assert stored.config.command == ("python3", "main.py", "--name", "my bot")
+    assert stored.config.command == tuple(saved.json()["effective"])
 
     bad = admin.put(
         "/api/bots/alpha/command", json={"command": 'python3 "unclosed'}
@@ -1579,7 +1563,7 @@ def test_bot_page_wires_command_card_and_status_polling(
     assert "atBottom" in page and "pkg-clear" in page
 
 
-def test_bot_page_wires_editor_edit_session_and_packages(
+def test_bot_page_wires_editor_and_packages(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:
     client, _fake, root = env
@@ -1588,7 +1572,7 @@ def test_bot_page_wires_editor_edit_session_and_packages(
     detail = admin.get("/bots/alpha")
     assert detail.status_code == 200, detail.text
     assert "vendor/codemirror/codemirror.js" in detail.text
-    assert "edit-session" in detail.text
+    assert "edit-session" not in detail.text
     assert "pkg-form" in detail.text
 
 
@@ -1748,7 +1732,7 @@ def test_upload_tree_into_data(env: tuple[TestClient, FakeHelper, Path]) -> None
     )
     assert resp.status_code == 200
     assert resp.json()["files"] == 2
-    data_dir = root / "bots" / "alpha" / "data"
+    data_dir = root / "bots" / "alpha" / "current"
     assert (data_dir / "install.sh").read_bytes() == b"#!/bin/sh\necho hi\n"
     assert (data_dir / "pkg" / "main.py").read_bytes() == b"print('x')\n"
     # Traversal in a supplied path is refused before anything lands.
@@ -1772,7 +1756,7 @@ def test_console_run_file(env: tuple[TestClient, FakeHelper, Path]) -> None:
     client, fake, root = env
     admin = setup_admin(client, root)
     create_bot(admin, "alpha")
-    data_dir = root / "bots" / "alpha" / "data"
+    data_dir = root / "bots" / "alpha" / "current"
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     resp = admin.post(
@@ -1803,7 +1787,7 @@ def test_status_measures_disk_once_until_an_action(
     # the next status read serves the refreshed value without walking.
     resp = admin.put(
         "/api/bots/alpha/files/content",
-        json={"zone": "data", "path": "note.txt", "content": "hello"},
+        json={"zone": "current", "path": "note.txt", "content": "hello"},
     )
     assert resp.status_code == 200
     assert fake.usage_calls == 2
@@ -1906,9 +1890,9 @@ def test_bot_page_install_cards_expose_attach(
 def test_command_info_expands_friendly_form(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:
-    # With a release layout on disk (current symlink + venv python),
-    # the standard spelling "python3 main.py" is what the field
-    # shows, while "effective" is the expanded absolute command that
+    # With a live tree on disk (current/ with its .venv), the
+    # standard spelling "python3 main.py" is what the field shows,
+    # while "effective" is the expanded absolute command that
     # actually runs.
     client, _fake, root = env
     admin = setup_admin(client, root)
@@ -1916,13 +1900,11 @@ def test_command_info_expands_friendly_form(
     store = StateStore(root / "botmgr.db")
     release_id = "20261127T010203-ab12"
     bot_dir = root / "bots" / "alpha"
-    release_dir = bot_dir / "releases" / release_id
-    release_dir.mkdir(parents=True)
-    (release_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
-    venv_python = bot_dir / "venvs" / release_id / "bin" / "python"
+    current = bot_dir / "current"
+    (current / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    venv_python = current / ".venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
     venv_python.write_text("", encoding="utf-8")
-    (bot_dir / "current").symlink_to(release_dir, target_is_directory=True)
     store.record_release("alpha", release_id, "zip upload")
     store.set_active_release("alpha", release_id)
 
@@ -1937,9 +1919,7 @@ def test_command_info_expands_friendly_form(
     assert saved.status_code == 200, saved.text
     assert saved.json()["override"] == ["python3", "main.py"]
     assert saved.json()["friendly"] == ["python3", "main.py"]
-    assert saved.json()["effective"][0].endswith(
-        "venvs/20261127T010203-ab12/bin/python"
-    )
+    assert saved.json()["effective"][0].endswith("current/.venv/bin/python")
     assert saved.json()["effective"][1].endswith("current/main.py")
     stored = store.get_bot("alpha")
     assert stored is not None

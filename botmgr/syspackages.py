@@ -69,8 +69,8 @@ def bot_dir(root: Path, bot: str) -> Path:
 
 def sysroot_dir(root: Path, bot: str) -> Path:
     """The manager-owned sysroot base (created by the helper's
-    ensure_layout, like releases/ and venvs/: the bot folder itself
-    is bot-owned and the manager cannot create directories in it)."""
+    ensure_layout, like releases/: the bot folder itself is bot-owned
+    and the manager cannot create directories in it)."""
     return bot_dir(root, bot) / "sysroot"
 
 

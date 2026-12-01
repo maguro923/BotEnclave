@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Changed: the per-bot file layout. The split between a writable
+  data/ tree and read-only releases/ (with per-release venvs/ and a
+  current symlink) is replaced by a single live tree, current/,
+  which holds the bot's files and its virtual environment (.venv)
+  and is both the bot's working directory and the file manager's
+  editable zone. releases/ now archives only previous states: when
+  a deploy or rollback replaces current/, the outgoing tree is
+  saved there together with a packages.txt freeze of its
+  environment. Rollback targets a chosen archive and rebuilds its
+  environment from that freeze; archives can be deleted individually
+  from the Deploy tab (the newest five are kept automatically).
+  Release edit sessions are removed — files are edited in current/
+  directly. Existing installations are migrated by moving the bot
+  folders by hand; there is no automatic migration.
+
+
 - Fixed: the web console froze permanently in several ordinary
   flows. Opening a bot's page before starting the bot attached the
   console stream before the tmux session existed; the attach died

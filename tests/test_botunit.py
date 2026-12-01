@@ -3,7 +3,7 @@
 tmux is faked: what matters here is the unit-side contract — running
 as the wrong user is refused, a missing launch.json fails, the
 decrypted credential file is discovered in CREDENTIALS_DIRECTORY and
-wins over the plain launch env, and dotenv mode lands data/.env at
+wins over the plain launch env, and dotenv mode lands current/.env at
 0600 before tmux is even invoked.
 """
 
@@ -39,7 +39,7 @@ class FakeTmux:
 
 def _write_launch(root: Path, bot: str, payload: dict[str, object]) -> Path:
     bot_dir = root / "bots" / bot
-    (bot_dir / "data").mkdir(parents=True)
+    (bot_dir / "current").mkdir(parents=True)
     (bot_dir / "logs").mkdir(parents=True)
     launch = bot_dir / "launch.json"
     launch.write_text(json.dumps(payload), encoding="utf-8")
@@ -74,7 +74,7 @@ def test_dotenv_mode_merges_credentials_and_writes_0600(
         bot,
         {
             "command": ["python3", "bot.py"],
-            "cwd": str(tmp_path / "bots" / bot / "data"),
+            "cwd": str(tmp_path / "bots" / bot / "current"),
             "env": {"PLAIN": "launch", "SHARED": "launch"},
             "dotenv_mode": True,
         },
@@ -88,7 +88,7 @@ def test_dotenv_mode_merges_credentials_and_writes_0600(
     fake = FakeTmux(new_session_rc=1)  # stop right after the .env write
     monkeypatch.setattr(botunit, "_tmux", fake)
     assert botunit.start_and_wait(tmp_path, bot, Path("/pkg")) == 1
-    dotenv = tmp_path / "bots" / bot / "data" / ".env"
+    dotenv = tmp_path / "bots" / bot / "current" / ".env"
     assert dotenv.stat().st_mode & 0o777 == 0o600
     text = dotenv.read_text(encoding="utf-8")
     assert "DISCORD_TOKEN=secret" in text

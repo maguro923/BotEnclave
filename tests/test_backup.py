@@ -25,12 +25,12 @@ TOKEN = "backup-token-42"
 def build_root(root: Path) -> str:
     store = StateStore(root / "botmgr.db")
     store.register_bot(
-        "alpha", LaunchConfig(("python3", "bot.py"), str(root / "bots/alpha/data"), {})
+        "alpha", LaunchConfig(("python3", "bot.py"), str(root / "bots/alpha/current"), {})
     )
     service = SecretsService(root, store)
     service.set_env("alpha", {"DISCORD_TOKEN": TOKEN}, "fernet")
     webhook_secret = WebhookSecrets(root).rotate("alpha")
-    data = root / "bots" / "alpha" / "data"
+    data = root / "bots" / "alpha" / "current"
     data.mkdir(parents=True, exist_ok=True)
     (data / "state.json").write_text('{"hp": 3}', encoding="utf-8")
     AuditLog(root / "audit.log").record("admin", "bot.create", "alpha")
@@ -64,7 +64,7 @@ def test_backup_restore_roundtrip(tmp_path: Path) -> None:
     ).hexdigest()
     assert hooks.verify("alpha", ts, sig, body) is True
     assert AuditLog(restored_root / "audit.log").verify_chain() is True
-    data = restored_root / "bots" / "alpha" / "data" / "state.json"
+    data = restored_root / "bots" / "alpha" / "current" / "state.json"
     assert json.loads(data.read_text(encoding="utf-8")) == {"hp": 3}
     # Secret files land with owner-only permissions.
     enc = restored_root / "secrets" / "alpha.env.enc"
@@ -155,10 +155,10 @@ def test_restore_reapplies_layout_as_root(tmp_path: Path) -> None:
     root.mkdir()
     store = StateStore(root / "botmgr.db")
     store.register_bot(
-        bot, LaunchConfig(("python3", "bot.py"), str(root / "bots" / bot / "data"), {})
+        bot, LaunchConfig(("python3", "bot.py"), str(root / "bots" / bot / "current"), {})
     )
     store.close()
-    data = root / "bots" / bot / "data"
+    data = root / "bots" / bot / "current"
     data.mkdir(parents=True)
     (data / ".env").write_text("DISCORD_TOKEN=x\n", encoding="utf-8")
     archive = create_backup(root, tmp_path / "backups")
@@ -170,10 +170,13 @@ def test_restore_reapplies_layout_as_root(tmp_path: Path) -> None:
         # hand-back is reported instead of applied.
         assert any("owned by root" in w for w in warnings)
         entry = pwd.getpwnam(user)  # the OS user was recreated
-        env_file = target / "bots" / bot / "data" / ".env"
+        env_file = target / "bots" / bot / "current" / ".env"
         st = env_file.stat()
-        assert st.st_uid == entry.pw_uid
-        assert st.st_mode & 0o777 == 0o600
-        assert (target / "bots" / bot / "data").stat().st_mode & 0o777 == 0o700
+        # current/ belongs to the manager (root here, since the target
+        # root is root-owned) with the bot's group.
+        assert st.st_uid == 0
+        assert st.st_gid == entry.pw_gid
+        assert st.st_mode & 0o777 == 0o660
+        assert (target / "bots" / bot / "current").stat().st_mode & 0o777 == 0o770
     finally:
         subprocess.run(["userdel", user], check=False, capture_output=True)

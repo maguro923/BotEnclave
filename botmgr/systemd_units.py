@@ -136,7 +136,7 @@ After=network.target
 Type=simple
 User=bm-{bot}
 Group=bm-{bot}
-WorkingDirectory={root}/bots/{bot}/data
+WorkingDirectory={root}/bots/{bot}/current
 Environment=PYTHONPATH={package_dir.parent}
 Environment=LANG=C.UTF-8
 {credential_line}ExecStart=/usr/bin/python3 -m botmgr.botunit --root {root} --bot {bot} --package-dir {package_dir}

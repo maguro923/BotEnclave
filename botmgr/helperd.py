@@ -123,10 +123,9 @@ class Executor(Protocol):
     ) -> str: ...
     def console_clear_history(self, bot: str) -> None: ...
     def ensure_layout(self, bot: str) -> None: ...
-    def publish_release(self, bot: str, release_id: str) -> None: ...
-    def point_current(self, bot: str, release_id: str) -> None: ...
-    def edit_begin(self, bot: str) -> str: ...
-    def edit_discard(self, bot: str) -> None: ...
+    def publish_current(self, bot: str, build_id: str) -> None: ...
+    def swap_current(self, bot: str, build_id: str) -> None: ...
+    def archive_current(self, bot: str, release_id: str, packages: str, meta: str) -> None: ...
     def disk_usage(self, bot: str) -> int: ...
     def file_list(self, bot: str, zone: str, rel: str) -> list[dict[str, object]]: ...
     def file_read(self, bot: str, zone: str, rel: str) -> dict[str, object]: ...
@@ -266,27 +265,30 @@ class Helper:
             bot = validate_bot_name(request.get("bot"))
             self.executor.ensure_layout(bot)
             return {"ready": True}
-        if op == "publish_release":
-            _reject_unknown_keys(request, {"op", "bot", "release_id"})
+        if op == "publish_current":
+            _reject_unknown_keys(request, {"op", "bot", "build_id"})
+            bot = validate_bot_name(request.get("bot"))
+            build_id = validate_release_id(request.get("build_id"))
+            self.executor.publish_current(bot, build_id)
+            return {"published": build_id}
+        if op == "swap_current":
+            _reject_unknown_keys(request, {"op", "bot", "build_id"})
+            bot = validate_bot_name(request.get("bot"))
+            build_id = validate_release_id(request.get("build_id"))
+            self.executor.swap_current(bot, build_id)
+            return {"current": build_id}
+        if op == "archive_current":
+            _reject_unknown_keys(request, {"op", "bot", "release_id", "packages", "meta"})
             bot = validate_bot_name(request.get("bot"))
             release_id = validate_release_id(request.get("release_id"))
-            self.executor.publish_release(bot, release_id)
-            return {"published": release_id}
-        if op == "point_current":
-            _reject_unknown_keys(request, {"op", "bot", "release_id"})
-            bot = validate_bot_name(request.get("bot"))
-            release_id = validate_release_id(request.get("release_id"))
-            self.executor.point_current(bot, release_id)
-            return {"current": release_id}
-        if op == "edit_begin":
-            _reject_unknown_keys(request, {"op", "bot"})
-            bot = validate_bot_name(request.get("bot"))
-            return {"base_release_id": self.executor.edit_begin(bot)}
-        if op == "edit_discard":
-            _reject_unknown_keys(request, {"op", "bot"})
-            bot = validate_bot_name(request.get("bot"))
-            self.executor.edit_discard(bot)
-            return {"discarded": bot}
+            packages = request.get("packages")
+            meta = request.get("meta")
+            if not isinstance(packages, str) or len(packages) > 262144:
+                raise RequestError("bad_request", "invalid packages text")
+            if not isinstance(meta, str) or len(meta) > 16384:
+                raise RequestError("bad_request", "invalid release metadata")
+            self.executor.archive_current(bot, release_id, packages, meta)
+            return {"archived": release_id}
         if op == "disk_usage":
             _reject_unknown_keys(request, {"op", "bot"})
             bot = validate_bot_name(request.get("bot"))
@@ -459,11 +461,10 @@ class SystemExecutor:
                 raise RuntimeError(f"useradd failed: {proc.stderr.strip()}")
         bot_dir = self.root / "bots" / bot
         group = self.manager_group or user
-        for sub, mode in (("data", 0o700), ("logs", 0o750)):
-            path = bot_dir / sub
-            path.mkdir(parents=True, exist_ok=True)
-            _run(["chown", f"{user}:{group}", str(path)])
-            path.chmod(mode)
+        logs_dir = bot_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        _run(["chown", f"{user}:{group}", str(logs_dir)])
+        logs_dir.chmod(0o750)
         self.ensure_layout(bot)
         # The bot folder itself belongs to the bot user (PLAN section 2.4):
         # without that, the bot cannot even traverse into its own tree.
@@ -474,127 +475,141 @@ class SystemExecutor:
         (self.root / "bots").chmod(0o711)
 
     def ensure_layout(self, bot: str) -> None:
-        """Create the manager-owned release areas (PLAN section 2.4):
-        releases/, venvs/ and sysroot/ belong to the manager (the owner
-        of the deployment root) with the bot's group allowed to
-        read/execute, so the bot can run its code but never rewrite a
-        release — or its system packages."""
+        """Create the manager-owned areas (PLAN section 2.4):
+        releases/ and sysroot/ belong to the manager with the bot's
+        group allowed to read, so the bot can never rewrite an archived
+        release or its system packages. current/ is also manager-owned,
+        but the bot's group has full access: it is the bot's live tree,
+        which the bot itself reads and writes while it runs."""
         user = username_for(bot)
         manager_uid = os.stat(self.root).st_uid
         bot_dir = self.root / "bots" / bot
-        for sub in ("releases", "venvs", "sysroot"):
+        for sub in ("releases", "sysroot"):
             path = bot_dir / sub
             path.mkdir(parents=True, exist_ok=True)
             _run(["chown", f"{manager_uid}:{user}", str(path)])
             path.chmod(0o750)
+        current_dir = bot_dir / "current"
+        current_dir.mkdir(parents=True, exist_ok=True)
+        _run(["chown", f"{manager_uid}:{user}", str(current_dir)])
+        current_dir.chmod(0o770)
 
-    def publish_release(self, bot: str, release_id: str) -> None:
-        """Hand a built release to the bot's group (PLAN 2.4).
+    def publish_current(self, bot: str, build_id: str) -> None:
+        """Hand a built tree to the bot's group (PLAN 2.4).
 
-        The deploy worker runs as the manager user and builds the
-        release as manager-owned files; only root may change their
-        group to the bot's group (the manager is not a member of it,
-        and a non-owner chown is EPERM), so publishing lives here.
-        Directories become 0750, files 0750 when executable else
-        0640; symlinks are never followed or modified, so a release
-        cannot redirect the chown/chmod outside its own tree.
+        The deploy worker runs as the manager user and builds the tree
+        as manager-owned files under releases/.build-<id>; only root
+        may change their group to the bot's group (the manager is not
+        a member of it, and a non-owner chown is EPERM), so publishing
+        lives here. The tree becomes the bot's live current/, so —
+        unlike an archived release — the group gets full access:
+        directories 0770, files 0770 when executable else 0660.
+        Symlinks are never followed or modified, so a tree cannot
+        redirect the chown/chmod outside itself.
         """
-        validate_release_id(release_id)
+        validate_release_id(build_id)
         try:
             gid = pwd.getpwnam(username_for(bot)).pw_gid
         except KeyError:
             raise RuntimeError(f"no OS user for bot {bot!r}") from None
-        bot_dir = self.root / "bots" / bot
-        for sub in ("releases", "venvs"):
-            base = bot_dir / sub / release_id
-            if base.is_symlink() or not base.is_dir():
-                raise RuntimeError(f"release tree missing: {base}")
-            for dirpath, _dirnames, filenames in os.walk(base):
-                dir_path = Path(dirpath)
-                os.chown(dir_path, -1, gid, follow_symlinks=False)
-                os.chmod(dir_path, 0o750, follow_symlinks=False)
-                for name in filenames:
-                    file_path = dir_path / name
-                    st = os.lstat(file_path)
-                    if stat.S_ISLNK(st.st_mode):
-                        continue
-                    os.chown(file_path, -1, gid, follow_symlinks=False)
-                    os.chmod(
-                        file_path,
-                        0o750 if st.st_mode & 0o111 else 0o640,
-                        follow_symlinks=False,
-                    )
+        base = self.root / "bots" / bot / "releases" / f".build-{build_id}"
+        if base.is_symlink() or not base.is_dir():
+            raise RuntimeError(f"build tree missing: {base}")
+        for dirpath, _dirnames, filenames in os.walk(base):
+            dir_path = Path(dirpath)
+            os.chown(dir_path, -1, gid, follow_symlinks=False)
+            os.chmod(dir_path, 0o770, follow_symlinks=False)
+            for name in filenames:
+                file_path = dir_path / name
+                st = os.lstat(file_path)
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                os.chown(file_path, -1, gid, follow_symlinks=False)
+                os.chmod(
+                    file_path,
+                    0o770 if st.st_mode & 0o111 else 0o660,
+                    follow_symlinks=False,
+                )
 
-    def point_current(self, bot: str, release_id: str) -> None:
-        """Switch the bot's ``current`` symlink to a release.
+    def swap_current(self, bot: str, build_id: str) -> None:
+        """Replace the bot's current/ with a published build tree.
 
         The bot folder belongs to the bot user and the manager has
-        traverse-only access to it, so the manager cannot create the
-        symlink itself (EACCES); the swap is done here, atomically
-        (temporary link + rename), like every other write into
-        bot-owned territory.
+        traverse-only access to it, so the manager cannot rename
+        inside it; the swap is done here. The outgoing tree is first
+        renamed aside (the manager has already archived it), the build
+        tree is renamed into place, and only then is the outgoing tree
+        deleted — if the second rename fails, the outgoing tree is
+        renamed back, so the bot is never left without a current/.
         """
+        validate_release_id(build_id)
+        bot_dir = self.root / "bots" / bot
+        build = bot_dir / "releases" / f".build-{build_id}"
+        if build.is_symlink() or not build.is_dir():
+            raise RuntimeError(f"build tree missing: {build}")
+        current = bot_dir / "current"
+        outgoing = bot_dir / "releases" / f".outgoing-{os.urandom(3).hex()}"
+        moved = False
+        if os.path.lexists(current):
+            if current.is_symlink() or not current.is_dir():
+                raise RuntimeError(f"current is not a directory: {current}")
+            os.rename(current, outgoing)
+            moved = True
+        try:
+            os.rename(build, current)
+        except OSError:
+            if moved:
+                os.rename(outgoing, current)
+            raise
+        if moved:
+            _make_removable(outgoing)
+            shutil.rmtree(outgoing, ignore_errors=True)
+
+    def archive_current(
+        self, bot: str, release_id: str, packages: str, meta: str
+    ) -> None:
+        """Archive the bot's current/ under releases/<release_id>.
+
+        The copy runs here because current/ also holds files the bot
+        created at runtime, which the manager may not be able to read.
+        The venv is not copied — the manager's freeze of it arrives as
+        ``packages`` and is stored as packages.txt, next to the
+        release metadata. current/.env (dotenv-mode plaintext secrets)
+        is never archived: secrets are regenerated from the secret
+        store at start, they do not belong in a rollback snapshot.
+        The archive is tightened to manager-only access (0750/0640):
+        nothing at runtime reads it, and a bot must not be able to
+        rewrite its own rollback history."""
         validate_release_id(release_id)
         bot_dir = self.root / "bots" / bot
-        release_dir = bot_dir / "releases" / release_id
-        if release_dir.is_symlink() or not release_dir.is_dir():
-            raise RuntimeError(f"release tree missing: {release_dir}")
-        tmp_link = bot_dir / f".current.tmp-{os.urandom(3).hex()}"
-        os.symlink(f"releases/{release_id}", tmp_link)
-        os.replace(tmp_link, bot_dir / "current")
-
-    def edit_begin(self, bot: str) -> str:
-        """Stage an editable copy of the active release under edit/.
-
-        Releases themselves stay immutable; the panel edits this copy
-        and a commit turns it into a brand-new release. The tree is
-        owned like a release (manager-owned, the bot's group may read)
-        so the deploy worker can build from it, while the bot itself
-        never sees the staging area. Symlinks are refused, mirroring
-        the release rules, and stale bytecode caches are not carried
-        into the next release.
-
-        A bot with no release yet gets an empty staging area (a
-        scratch session, base "") so its first release can be written
-        by hand in the panel; the commit path refuses if a release
-        has appeared in the meantime."""
-        bot_dir = self.root / "bots" / bot
         current = bot_dir / "current"
-        source: Path | None = None
-        base = ""
-        if current.is_symlink():
-            base = Path(os.readlink(current)).name
-            validate_release_id(base)
-            source = bot_dir / "releases" / base
-            if source.is_symlink() or not source.is_dir():
-                raise RuntimeError(f"active release tree missing: {source}")
-        target = bot_dir / "edit"
+        if current.is_symlink() or not current.is_dir():
+            raise RuntimeError(f"current tree missing: {current}")
+        target = bot_dir / "releases" / release_id
         if target.is_symlink():
-            raise RuntimeError(f"refusing a symlinked edit directory: {target}")
+            raise RuntimeError(f"refusing a symlinked archive: {target}")
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir()
-        if source is not None:
-            _copy_tree_no_links(source, target)
+        _copy_live_tree(current, target)
+        (target / "packages.txt").write_text(packages, encoding="utf-8")
+        (target / "release.json").write_text(meta, encoding="utf-8")
+        # The archive belongs to the manager (so the manager can read
+        # it back for a rollback and delete it on GC) with the bot's
+        # group allowed to read; the copies were made by root and may
+        # carry any owner, so ownership is set explicitly here.
         manager_uid = os.stat(self.root).st_uid
         try:
             gid = pwd.getpwnam(username_for(bot)).pw_gid
         except KeyError:
-            raise RuntimeError(f"no OS user for bot {bot!r}") from None
+            gid = -1
         for dirpath, _dirnames, filenames in os.walk(target):
-            dir_path = Path(dirpath)
-            os.chown(dir_path, manager_uid, gid, follow_symlinks=False)
-            os.chmod(dir_path, 0o750, follow_symlinks=False)
+            os.chown(dirpath, manager_uid, gid, follow_symlinks=False)
+            os.chmod(dirpath, 0o750, follow_symlinks=False)
             for name in filenames:
-                file_path = dir_path / name
-                os.chown(file_path, manager_uid, gid, follow_symlinks=False)
-                os.chmod(file_path, 0o640, follow_symlinks=False)
-        return base
-
-    def edit_discard(self, bot: str) -> None:
-        target = self.root / "bots" / bot / "edit"
-        if target.is_symlink():
-            raise RuntimeError(f"refusing a symlinked edit directory: {target}")
-        shutil.rmtree(target, ignore_errors=True)
+                file_path = Path(dirpath) / name
+                if not file_path.is_symlink():
+                    os.chown(file_path, manager_uid, gid, follow_symlinks=False)
+                    os.chmod(file_path, 0o640, follow_symlinks=False)
 
     def delete_user(self, bot: str) -> None:
         user = username_for(bot)
@@ -829,7 +844,7 @@ class SystemExecutor:
 
     def start_bot(self, bot: str, launch: dict[str, object]) -> ProcessIdentity:
         user = username_for(bot)
-        data_dir = self.root / "bots" / bot / "data"
+        work_dir = self.root / "bots" / bot / "current"
         launch = dict(launch)
         if launch.pop("via_unit", False):
             return self._start_via_unit(bot, launch)
@@ -841,16 +856,16 @@ class SystemExecutor:
             env.update(self._credential_env(bot))
         if launch.pop("dotenv_mode", False):
             # dotenv compatibility mode (PLAN 2.8): the merged env also
-            # lands as data/.env, bot-owned 0600. Plaintext on disk is the
-            # documented weakness of this mode.
-            dotenv = data_dir / ".env"
-            tmp = data_dir / f".env.tmp-{os.urandom(4).hex()}"
+            # lands as current/.env, bot-owned 0600. Plaintext on disk is
+            # the documented weakness of this mode.
+            dotenv = work_dir / ".env"
+            tmp = work_dir / f".env.tmp-{os.urandom(4).hex()}"
             tmp.write_text(format_env_text(env), encoding="utf-8")
             _run(["chown", f"{user}:{user}", str(tmp)])
             tmp.chmod(0o600)
             os.replace(tmp, dotenv)
         launch["env"] = env
-        fifo = data_dir / f".launch-{os.urandom(6).hex()}.fifo"
+        fifo = work_dir / f".launch-{os.urandom(6).hex()}.fifo"
         os.mkfifo(fifo, 0o600)
         package_parent = str(self.package_dir.parent)
         # The pane command runs through /bin/sh (tmux default-shell):
@@ -1010,12 +1025,12 @@ class SystemExecutor:
 
     def ensure_shell(self, bot: str) -> None:
         """Make sure the bot's tmux server has a "shell" session: an
-        interactive /bin/sh as the bot user in data/, for install
+        interactive /bin/sh as the bot user in current/, for install
         scripts and other manual work. It carries no log capture (what
         is typed there, installers' output included, is not part of
         the bot's console log) and no privilege beyond the bot's own:
         the bot's deployed code runs as the same user."""
-        data_dir = self.root / "bots" / bot / "data"
+        work_dir = self.root / "bots" / bot / "current"
         proc = self._tmux(bot, "has-session", "-t", "shell")
         if proc.returncode == 0:
             dead = self._tmux(
@@ -1029,7 +1044,7 @@ class SystemExecutor:
                     "-t",
                     "shell",
                     "-c",
-                    str(data_dir),
+                    str(work_dir),
                     *self._shell_command(bot),
                 )
                 if proc.returncode != 0:
@@ -1044,7 +1059,7 @@ class SystemExecutor:
             "-s",
             "shell",
             "-c",
-            str(data_dir),
+            str(work_dir),
             *self._shell_command(bot),
         )
         if proc.returncode != 0:
@@ -1054,7 +1069,7 @@ class SystemExecutor:
         self, bot: str, rel: str, args: str = "", preview: bool = False
     ) -> str:
         """Type a file's run command into the bot's shell session and
-        return the command line used. The file must live in data/
+        return the command line used. The file must live in current/
         (the file manager's resolution rules apply: no symlinks, no
         escapes). Scripts run through their interpreter, so no
         executable bit is needed; anything else is executed directly.
@@ -1069,7 +1084,7 @@ class SystemExecutor:
         parts = fileops._split(rel)
         if not parts:
             raise fileops.FileOpError("bad_path", "a file path is required")
-        target = fileops._resolve(bot_root, "data", rel)
+        target = fileops._resolve(bot_root, "current", rel)
         if not target.is_file():
             raise fileops.FileOpError("not_file", f"not a file: {rel}")
         rel_posix = "/".join(parts)
@@ -1077,12 +1092,9 @@ class SystemExecutor:
             argv = ["bash", rel_posix]
         elif rel_posix.endswith(".py"):
             python = "python3"
-            current = bot_root / "current"
-            if current.is_symlink():
-                release_id = Path(os.readlink(current)).name
-                candidate = bot_root / "venvs" / release_id / "bin" / "python"
-                if candidate.exists():
-                    python = str(candidate)
+            candidate = bot_root / "current" / ".venv" / "bin" / "python"
+            if candidate.exists():
+                python = str(candidate)
             argv = [python, rel_posix]
         else:
             argv = ["./" + rel_posix]
@@ -1136,19 +1148,16 @@ class SystemExecutor:
     def _chown_written(self, bot: str, zone: str, path: Path) -> None:
         """Hand a helper-written path to its real owner. The helper
         runs as root, so without this a panel-written file lands
-        root-owned inside somebody else's tree. In data/ the owner is
-        the bot; in the edit staging area it is the manager, whose
-        deploy worker must read the tree back when the edit is saved
-        as a release (a bot-owned 0640 staging file is unreadable to
-        it). Best effort: a non-root executor (direct mode) already
-        owns what it writes. Symlinks are never followed."""
+        root-owned inside somebody else's tree. Files in current/
+        belong to the manager with the bot's group, like everything
+        the deploy pipeline publishes there. Best effort: a non-root
+        executor (direct mode) already owns what it writes. Symlinks
+        are never followed."""
         try:
             bot_entry = pwd.getpwnam(username_for(bot))
         except KeyError:
             return
-        if zone == "data":
-            uid, gid = bot_entry.pw_uid, bot_entry.pw_gid
-        elif zone == "edit":
+        if zone == "current":
             uid, gid = os.stat(self.root).st_uid, bot_entry.pw_gid
         else:
             return
@@ -1156,6 +1165,15 @@ class SystemExecutor:
             if path.is_symlink():
                 return
             os.chown(path, uid, gid, follow_symlinks=False)
+            if not path.is_dir():
+                # Ownership moved to the manager, so the bot's access
+                # now runs through the group: a file that was private
+                # to its creator (0600) must gain group read/write, or
+                # the bot loses its own file the moment the panel (or
+                # an upload) rewrites it.
+                mode = path.stat().st_mode
+                widened = mode | 0o660 | (0o110 if mode & 0o111 else 0)
+                os.chmod(path, widened, follow_symlinks=False)
         except OSError:
             pass
 
@@ -1166,7 +1184,7 @@ class SystemExecutor:
     def file_mkdir(self, bot: str, zone: str, rel: str) -> None:
         target = fileops.make_dir(self._bot_root(bot), zone, rel)
         self._chown_written(bot, zone, target)
-        target.chmod(0o750)
+        target.chmod(0o770 if zone == "current" else 0o750)
 
     def file_delete(self, bot: str, zone: str, rel: str) -> None:
         fileops.delete_path(self._bot_root(bot), zone, rel)
@@ -1175,13 +1193,16 @@ class SystemExecutor:
         fileops.rename_path(self._bot_root(bot), zone, src, dst)
 
     def install_tree(self, bot: str, source: str) -> dict[str, object]:
-        """Copy a manager-staged tree into the bot's data/ (the
+        """Copy a manager-staged tree into the bot's current/ (the
         file/folder upload). The staging area must live under the data
         root's tmp/ — that is the only place the manager may stage an
         upload — and symlinks are refused outright: an upload carries
         plain files only, and a link could redirect the copy (or the
-        chown) outside data/. Copied files become the bot user's,
-        0644; directories 0755 (data/ itself stays 0700)."""
+        chown) outside current/. A top-level .venv entry is refused:
+        the live virtual environment is rebuilt by deploys and package
+        operations, never overwritten by an upload. Copied files
+        become manager-owned with the bot's group, 0660; directories
+        0770, matching what the deploy pipeline publishes."""
         src = Path(source)
         tmp_real = Path(os.path.realpath(self.root / "tmp"))
         src_real = Path(os.path.realpath(src))
@@ -1189,9 +1210,12 @@ class SystemExecutor:
             raise RuntimeError("upload staging area is outside the data root tmp/")
         if not src.is_dir():
             raise RuntimeError("upload staging area is missing")
-        data_dir = self.root / "bots" / bot / "data"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        pw = pwd.getpwnam(username_for(bot))
+        if (src / ".venv").exists():
+            raise RuntimeError("upload must not contain a .venv directory")
+        current_dir = self.root / "bots" / bot / "current"
+        current_dir.mkdir(parents=True, exist_ok=True)
+        manager_uid = os.stat(self.root).st_uid
+        gid = pwd.getpwnam(username_for(bot)).pw_gid
         files = 0
         total = 0
         for dirpath, dirnames, filenames in os.walk(src):
@@ -1199,16 +1223,17 @@ class SystemExecutor:
                 if (Path(dirpath) / name).is_symlink():
                     raise RuntimeError(f"upload contains a symlink: {name}")
             rel_dir = Path(dirpath).relative_to(src)
-            dest_dir = data_dir / rel_dir
+            dest_dir = current_dir / rel_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
-            os.chown(dest_dir, pw.pw_uid, pw.pw_gid)
-            dest_dir.chmod(0o700 if rel_dir == Path(".") else 0o755)
+            if rel_dir != Path("."):
+                os.chown(dest_dir, manager_uid, gid)
+                dest_dir.chmod(0o770)
             for name in filenames:
                 staged = Path(dirpath) / name
                 dest = dest_dir / name
                 shutil.copyfile(staged, dest)
-                os.chown(dest, pw.pw_uid, pw.pw_gid)
-                dest.chmod(0o644)
+                os.chown(dest, manager_uid, gid)
+                dest.chmod(0o660)
                 files += 1
                 total += staged.stat().st_size
         return {"files": files, "bytes": total}
@@ -1251,20 +1276,22 @@ class SystemExecutor:
         return exit_code if exit_code is not None else -1
 
 
-def _copy_tree_no_links(source: Path, target: Path) -> None:
-    """Copy a release tree into the edit staging area. Symlinks are
-    refused (releases never legitimately contain them) and bytecode
-    caches are skipped so they cannot leak into the next release."""
+def _copy_live_tree(source: Path, target: Path) -> None:
+    """Copy a bot's live tree into an archive. The venv, the dotenv
+    secrets file and bytecode caches are skipped; non-regular files
+    (FIFOs, sockets) are skipped — a leftover launch FIFO must never
+    block or leak into an archive. Symlinks are recreated as-is and
+    never followed."""
     for entry in os.scandir(source):
-        if entry.is_symlink():
-            raise RuntimeError(f"refusing to copy a symlinked entry: {entry.path}")
+        if entry.name in (".venv", ".env", "__pycache__"):
+            continue
         dest = target / entry.name
-        if entry.is_dir(follow_symlinks=False):
-            if entry.name == "__pycache__":
-                continue
+        if entry.is_symlink():
+            os.symlink(os.readlink(entry.path), dest)
+        elif entry.is_dir(follow_symlinks=False):
             dest.mkdir()
-            _copy_tree_no_links(Path(entry.path), dest)
-        else:
+            _copy_live_tree(Path(entry.path), dest)
+        elif entry.is_file(follow_symlinks=False):
             shutil.copy2(entry.path, dest)
 
 

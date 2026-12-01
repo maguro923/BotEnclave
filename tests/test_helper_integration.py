@@ -52,12 +52,13 @@ def launch(helper: Helper, bot: str, script: str, env_text: str = "") -> dict:
     fixtures = helper.fixtures_dir  # type: ignore[attr-defined]
     return {
         "command": ["/usr/bin/python3", str(fixtures / script)],
-        "cwd": str(helper.root / "bots" / bot / "data"),
+        "cwd": str(helper.root / "bots" / bot / "current"),
         "env_text": env_text,
     }
 
 
 def start(helper: Helper, bot: str, script: str, env_text: str = "") -> dict:
+    helper.handle({"op": "ensure_layout", "bot": bot})
     resp = helper.handle(
         {"op": "start_bot", "bot": bot, "launch": launch(helper, bot, script, env_text)}
     )
@@ -76,11 +77,26 @@ def test_user_lifecycle_and_dir_permissions(helper: Helper) -> None:
         ["id", "-u", "bm-itest1"], capture_output=True, text=True, check=True
     ).stdout.strip()
     assert uid.isdigit()
-    data = helper.root / "bots" / BOT_A / "data"
     logs = helper.root / "bots" / BOT_A / "logs"
-    assert data.stat().st_mode & 0o777 == 0o700
     assert logs.stat().st_mode & 0o777 == 0o750
     assert (helper.root / "bots" / BOT_A).stat().st_mode & 0o777 == 0o710
+    resp = helper.handle({"op": "ensure_layout", "bot": BOT_A})
+    assert resp["ok"] is True, resp
+    bot_dir = helper.root / "bots" / BOT_A
+    # current/ is manager-owned with the bot's group (0770): the bot
+    # and the manager both work in the live tree.
+    current = bot_dir / "current"
+    assert current.stat().st_mode & 0o777 == 0o770
+    assert current.stat().st_uid == 0  # manager-owned (root in this VM)
+    assert current.stat().st_gid == int(
+        subprocess.run(
+            ["id", "-g", "bm-itest1"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    )
+    # releases/ holds archives only: manager-owned, bot group read.
+    releases = bot_dir / "releases"
+    assert releases.stat().st_mode & 0o777 == 0o750
+    assert releases.stat().st_uid == 0
 
 
 def test_sleeper_runs_as_bot_user_and_stops(helper: Helper) -> None:
@@ -145,7 +161,7 @@ def test_crasher_exit_code_is_reported(helper: Helper) -> None:
 
 def test_forker_child_is_reaped_on_stop(helper: Helper) -> None:
     helper.handle({"op": "create_user", "bot": BOT_A})
-    pid_file = helper.root / "bots" / BOT_A / "data" / "pids.txt"
+    pid_file = helper.root / "bots" / BOT_A / "current" / "pids.txt"
     identity = start(
         helper, BOT_A, "forker.py", env_text=f"FORKER_PID_FILE={pid_file}\n"
     )
@@ -173,10 +189,11 @@ def test_forker_child_is_reaped_on_stop(helper: Helper) -> None:
 def test_snooper_cannot_read_other_bots_data(helper: Helper) -> None:
     helper.handle({"op": "create_user", "bot": BOT_A})
     helper.handle({"op": "create_user", "bot": BOT_B})
-    secret = helper.root / "bots" / BOT_B / "data" / "secret.txt"
+    helper.handle({"op": "ensure_layout", "bot": BOT_B})
+    secret = helper.root / "bots" / BOT_B / "current" / "secret.txt"
     secret.write_text("top secret", encoding="utf-8")
     subprocess.run(["chown", "bm-itest2:bm-itest2", str(secret)], check=True)
-    report = helper.root / "bots" / BOT_A / "data" / "report.txt"
+    report = helper.root / "bots" / BOT_A / "current" / "report.txt"
     env_text = f"SNOOPER_TARGET={secret}\nSNOOPER_REPORT={report}\n"
     start(helper, BOT_A, "snooper.py", env_text=env_text)
     assert wait_until(lambda: report.exists())
@@ -185,19 +202,21 @@ def test_snooper_cannot_read_other_bots_data(helper: Helper) -> None:
 
 def test_layout_dirs_and_file_ops(helper: Helper) -> None:
     helper.handle({"op": "create_user", "bot": BOT_A})
+    helper.handle({"op": "ensure_layout", "bot": BOT_A})
     bot_dir = helper.root / "bots" / BOT_A
-    for sub in ("releases", "venvs"):
+    for sub in ("releases", "sysroot"):
         path = bot_dir / sub
         assert path.is_dir()
         assert path.stat().st_mode & 0o777 == 0o750
         assert path.stat().st_uid == 0  # manager-owned (root in this VM)
+    assert (bot_dir / "current").stat().st_mode & 0o777 == 0o770
     resp = helper.handle(
-        {"op": "file_write", "bot": BOT_A, "zone": "data",
+        {"op": "file_write", "bot": BOT_A, "zone": "current",
          "path": "config.json", "content": '{"x": 1}'}
     )
     assert resp["ok"] is True, resp
     resp = helper.handle(
-        {"op": "file_read", "bot": BOT_A, "zone": "data", "path": "config.json"}
+        {"op": "file_read", "bot": BOT_A, "zone": "current", "path": "config.json"}
     )
     assert resp["result"]["content"] == '{"x": 1}'
     # The helper itself refuses writes to read-only zones.
@@ -208,17 +227,18 @@ def test_layout_dirs_and_file_ops(helper: Helper) -> None:
     assert resp["ok"] is False
     assert resp["error"] == "read_only"
     resp = helper.handle(
-        {"op": "file_read", "bot": BOT_A, "zone": "data", "path": "../logs/x"}
+        {"op": "file_read", "bot": BOT_A, "zone": "current", "path": "../logs/x"}
     )
     assert resp["ok"] is False
 
 
 def test_dotenv_mode_writes_env_file(helper: Helper) -> None:
     helper.handle({"op": "create_user", "bot": BOT_A})
+    helper.handle({"op": "ensure_layout", "bot": BOT_A})
     fixtures = helper.fixtures_dir  # type: ignore[attr-defined]
     launch_payload = {
         "command": ["/usr/bin/python3", str(fixtures / "sleeper.py")],
-        "cwd": str(helper.root / "bots" / BOT_A / "data"),
+        "cwd": str(helper.root / "bots" / BOT_A / "current"),
         "env": {"MY_TOKEN": "abc123"},
         "dotenv_mode": True,
     }
@@ -227,7 +247,7 @@ def test_dotenv_mode_writes_env_file(helper: Helper) -> None:
     )
     assert resp["ok"] is True, resp
     identity = resp["result"]["identity"]
-    dotenv = helper.root / "bots" / BOT_A / "data" / ".env"
+    dotenv = helper.root / "bots" / BOT_A / "current" / ".env"
     assert dotenv.read_text(encoding="utf-8") == "MY_TOKEN=abc123\n"
     assert dotenv.stat().st_mode & 0o777 == 0o600
     bot_uid = int(
@@ -242,6 +262,7 @@ def test_dotenv_mode_writes_env_file(helper: Helper) -> None:
 
 
 def test_systemd_creds_injection_via_helper(helper: Helper) -> None:
+    helper.handle({"op": "ensure_layout", "bot": BOT_A})
     from botmgr.envstore import SecretsError, SecretsService
     from botmgr.store import StateStore
 
@@ -250,7 +271,7 @@ def test_systemd_creds_injection_via_helper(helper: Helper) -> None:
     store.register_bot(
         BOT_A,
         LaunchConfig(
-            ("python3", "x"), str(helper.root / "bots" / BOT_A / "data"), {}
+            ("python3", "x"), str(helper.root / "bots" / BOT_A / "current"), {}
         ),
     )
     service = SecretsService(helper.root, store)
@@ -261,7 +282,7 @@ def test_systemd_creds_injection_via_helper(helper: Helper) -> None:
     fixtures = helper.fixtures_dir  # type: ignore[attr-defined]
     launch_payload = {
         "command": ["/usr/bin/python3", str(fixtures / "envdump.py")],
-        "cwd": str(helper.root / "bots" / BOT_A / "data"),
+        "cwd": str(helper.root / "bots" / BOT_A / "current"),
         "env": {},
         "use_credential": True,
     }
@@ -270,7 +291,7 @@ def test_systemd_creds_injection_via_helper(helper: Helper) -> None:
     )
     assert resp["ok"] is True, resp
     identity = resp["result"]["identity"]
-    dump = helper.root / "bots" / BOT_A / "data" / "envdump.txt"
+    dump = helper.root / "bots" / BOT_A / "current" / "envdump.txt"
     assert wait_until(lambda: dump.exists())
     assert dump.read_text(encoding="utf-8") == "cred-secret-1"
     helper.handle(
@@ -302,11 +323,12 @@ def test_bot_via_systemd_unit_with_credential(helper: Helper) -> None:
     unit_name = systemd_units.bot_unit_name(bot)
     unit_path = Path("/etc/systemd/system") / unit_name
     helper.handle({"op": "create_user", "bot": bot})
+    helper.handle({"op": "ensure_layout", "bot": bot})
     store = StateStore(helper.root / "botmgr.db")
     store.register_bot(
         bot,
         LaunchConfig(
-            ("python3", "x"), str(helper.root / "bots" / bot / "data"), {}
+            ("python3", "x"), str(helper.root / "bots" / bot / "current"), {}
         ),
     )
     SecretsService(helper.root, store).set_env(
@@ -333,7 +355,7 @@ def test_bot_via_systemd_unit_with_credential(helper: Helper) -> None:
         fixtures = helper.fixtures_dir  # type: ignore[attr-defined]
         launch_payload = {
             "command": ["/usr/bin/python3", str(fixtures / "envdump.py")],
-            "cwd": str(helper.root / "bots" / bot / "data"),
+            "cwd": str(helper.root / "bots" / bot / "current"),
             "env": {},
             "via_unit": True,
         }
@@ -342,7 +364,7 @@ def test_bot_via_systemd_unit_with_credential(helper: Helper) -> None:
         )
         assert resp["ok"] is True, resp
         identity = resp["result"]["identity"]
-        dump = helper.root / "bots" / bot / "data" / "envdump.txt"
+        dump = helper.root / "bots" / bot / "current" / "envdump.txt"
         assert wait_until(lambda: dump.exists())
         assert dump.read_text(encoding="utf-8") == "unit-secret-7"
         # launch.json carries no secret values.
@@ -405,7 +427,7 @@ def test_watchdog_reports_eater_over_rss_budget(helper: Helper) -> None:
         BOT_A,
         LaunchConfig(
             ("/usr/bin/python3", str(fixtures / "eater.py"), "64"),
-            str(helper.root / "bots" / BOT_A / "data"),
+            str(helper.root / "bots" / BOT_A / "current"),
             {},
         ),
     )
@@ -425,67 +447,37 @@ def test_watchdog_reports_eater_over_rss_budget(helper: Helper) -> None:
         supervisor.stop(BOT_A)
 
 
-def test_panel_written_files_belong_to_the_bot(helper: Helper) -> None:
+def test_panel_written_files_belong_to_the_manager(helper: Helper) -> None:
     import pwd
 
     helper.handle({"op": "create_user", "bot": BOT_A})
-    uid = pwd.getpwnam(f"bm-{BOT_A}").pw_uid
+    helper.handle({"op": "ensure_layout", "bot": BOT_A})
+    bot_gid = pwd.getpwnam(f"bm-{BOT_A}").pw_gid
     resp = helper.handle(
-        {"op": "file_write", "bot": BOT_A, "zone": "data",
+        {"op": "file_write", "bot": BOT_A, "zone": "current",
          "path": "owned.txt", "content": "x"}
     )
     assert resp["ok"] is True, resp
-    written = helper.root / "bots" / BOT_A / "data" / "owned.txt"
-    assert written.stat().st_uid == uid  # not root: the bot must read it
+    written = helper.root / "bots" / BOT_A / "current" / "owned.txt"
+    # current/ is the manager's tree shared with the bot's group: a
+    # panel-written file belongs to the manager (the data root's
+    # owner; root in this VM) with the bot's group, so the bot reads
+    # and writes it through the group.
+    assert written.stat().st_uid == helper.root.stat().st_uid
+    assert written.stat().st_gid == bot_gid
+    assert written.stat().st_mode & 0o777 == 0o660
     resp = helper.handle(
-        {"op": "file_mkdir", "bot": BOT_A, "zone": "data", "path": "subdir"}
+        {"op": "file_mkdir", "bot": BOT_A, "zone": "current", "path": "subdir"}
     )
     assert resp["ok"] is True, resp
-    made = helper.root / "bots" / BOT_A / "data" / "subdir"
-    assert made.stat().st_uid == uid
+    made = helper.root / "bots" / BOT_A / "current" / "subdir"
+    assert made.stat().st_uid == helper.root.stat().st_uid
+    assert made.stat().st_gid == bot_gid
+    assert made.stat().st_mode & 0o777 == 0o770
 
 
-def test_edit_begin_stages_a_copy_and_discard_removes_it(helper: Helper) -> None:
-    resp = helper.handle({"op": "create_user", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    release_id = "20261127T010203-ab12"
-    release_dir = helper.root / "bots" / BOT_A / "releases" / release_id
-    release_dir.mkdir(parents=True)
-    (release_dir / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (helper.root / "bots" / BOT_A / "venvs" / release_id).mkdir(parents=True)
-    resp = helper.handle(
-        {"op": "publish_release", "bot": BOT_A, "release_id": release_id}
-    )
-    assert resp["ok"] is True, resp
-    resp = helper.handle(
-        {"op": "point_current", "bot": BOT_A, "release_id": release_id}
-    )
-    assert resp["ok"] is True, resp
-    resp = helper.handle({"op": "edit_begin", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    assert resp["result"]["base_release_id"] == release_id
-    staged = helper.root / "bots" / BOT_A / "edit" / "main.py"
-    assert staged.read_text(encoding="utf-8") == "VALUE = 1\n"
-    # The staged copy is editable through the file operations, and the
-    # release itself does not change.
-    resp = helper.handle(
-        {
-            "op": "file_write",
-            "bot": BOT_A,
-            "zone": "edit",
-            "path": "main.py",
-            "content": "VALUE = 2\n",
-        }
-    )
-    assert resp["ok"] is True, resp
-    assert staged.read_text(encoding="utf-8") == "VALUE = 2\n"
-    assert (release_dir / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    resp = helper.handle({"op": "edit_discard", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    assert not (helper.root / "bots" / BOT_A / "edit").exists()
 
-
-def test_edit_zone_writes_belong_to_the_manager(
+def test_current_zone_writes_belong_to_the_manager(
     helper: Helper, tmp_path: Path
 ) -> None:
     import pwd as pwd_module
@@ -504,62 +496,43 @@ def test_edit_zone_writes_belong_to_the_manager(
     )
     try:
         assert h.handle({"op": "create_user", "bot": BOT_A})["ok"] is True
-        release_id = "20261127T010203-ab12"
-        release_dir = root / "bots" / BOT_A / "releases" / release_id
-        release_dir.mkdir(parents=True)
-        (release_dir / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
-        (root / "bots" / BOT_A / "venvs" / release_id).mkdir(parents=True)
-        resp = h.handle(
-            {"op": "publish_release", "bot": BOT_A, "release_id": release_id}
-        )
-        assert resp["ok"] is True, resp
-        resp = h.handle(
-            {"op": "point_current", "bot": BOT_A, "release_id": release_id}
-        )
-        assert resp["ok"] is True, resp
-        resp = h.handle({"op": "edit_begin", "bot": BOT_A})
-        assert resp["ok"] is True, resp
-        # A new file in the staging area belongs to the manager, whose
-        # deploy worker must read the whole tree back at commit time.
+        assert h.handle({"op": "ensure_layout", "bot": BOT_A})["ok"] is True
+        bot_entry = pwd_module.getpwnam("bm-itest1")
+        current = root / "bots" / BOT_A / "current"
+        assert os.stat(current).st_uid == 65534
+        assert os.stat(current).st_gid == bot_entry.pw_gid
+        # A new file in current/ belongs to the manager with the bot's
+        # group: the deploy pipeline reads the whole tree back, and
+        # the bot works in it through the group.
         resp = h.handle(
             {
                 "op": "file_write",
                 "bot": BOT_A,
-                "zone": "edit",
+                "zone": "current",
                 "path": "extra.py",
                 "content": "X = 1\n",
             }
         )
         assert resp["ok"] is True, resp
-        assert os.stat(root / "bots" / BOT_A / "edit" / "extra.py").st_uid == 65534
-        # Editing the staged copy keeps the manager as its owner.
-        resp = h.handle(
-            {
-                "op": "file_write",
-                "bot": BOT_A,
-                "zone": "edit",
-                "path": "main.py",
-                "content": "VALUE = 2\n",
-            }
-        )
-        assert resp["ok"] is True, resp
-        assert os.stat(root / "bots" / BOT_A / "edit" / "main.py").st_uid == 65534
-        # Data-zone writes belong to the bot user instead.
-        resp = h.handle(
-            {
-                "op": "file_write",
-                "bot": BOT_A,
-                "zone": "data",
-                "path": "note.txt",
-                "content": "hi",
-            }
-        )
-        assert resp["ok"] is True, resp
-        bot_uid = pwd_module.getpwnam("bm-itest1").pw_uid
-        assert os.stat(root / "bots" / BOT_A / "data" / "note.txt").st_uid == bot_uid
+        written = os.stat(current / "extra.py")
+        assert written.st_uid == 65534
+        assert written.st_gid == bot_entry.pw_gid
+        # The retired zones are refused.
+        for zone in ("data", "edit"):
+            resp = h.handle(
+                {
+                    "op": "file_write",
+                    "bot": BOT_A,
+                    "zone": zone,
+                    "path": "x.txt",
+                    "content": "x",
+                }
+            )
+            assert resp["ok"] is False, zone
     finally:
         h.handle({"op": "delete_bot_files", "bot": BOT_A})
         h.handle({"op": "delete_user", "bot": BOT_A})
+
 
 
 def test_delete_removes_tree_and_user_despite_a_live_process(
@@ -620,34 +593,4 @@ def test_store_credential_encrypts_via_helper(helper: Helper) -> None:
     h.handle({"op": "delete_bot_files", "bot": BOT_A})
     h.handle({"op": "delete_user", "bot": BOT_A})
 
-
-def test_edit_begin_without_a_release_stages_an_empty_tree(helper: Helper) -> None:
-    """A brand-new bot has nothing to copy: the edit session starts
-    from an empty staging area so the first release can be written by
-    hand in the panel."""
-    h = helper
-    resp = h.handle({"op": "create_user", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    resp = h.handle({"op": "edit_begin", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    assert resp["result"]["base_release_id"] == ""
-    edit_dir = h.root / "bots" / BOT_A / "edit"
-    assert edit_dir.is_dir()
-    assert list(edit_dir.iterdir()) == []
-    assert edit_dir.stat().st_mode & 0o777 == 0o750
-    resp = h.handle(
-        {
-            "op": "file_write",
-            "bot": BOT_A,
-            "zone": "edit",
-            "path": "main.py",
-            "content": "VALUE = 1\n",
-        }
-    )
-    assert resp["ok"] is True, resp
-    assert (edit_dir / "main.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    resp = h.handle({"op": "edit_discard", "bot": BOT_A})
-    assert resp["ok"] is True, resp
-    assert not edit_dir.exists()
-    h.handle({"op": "delete_user", "bot": BOT_A})
 

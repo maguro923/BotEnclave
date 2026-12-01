@@ -172,56 +172,57 @@ def test_config_from_json_accepts_rlimits() -> None:
     assert config.rlimit_nproc == 64
 
 
-def _bot_dir(tmp_path: Path, *, with_release: bool = True) -> Path:
+def _bot_dir(tmp_path: Path, *, with_venv: bool = True) -> Path:
     bot_dir = tmp_path / "bots" / "alpha"
-    (bot_dir / "data").mkdir(parents=True)
-    if with_release:
-        release_id = "20261127T010203-ab12"
-        release_dir = bot_dir / "releases" / release_id
-        release_dir.mkdir(parents=True)
-        (release_dir / "main.py").write_text("print('release')\n", encoding="utf-8")
-        venv_python = bot_dir / "venvs" / release_id / "bin" / "python"
+    current = bot_dir / "current"
+    current.mkdir(parents=True)
+    (current / "main.py").write_text("print('current')\n", encoding="utf-8")
+    if with_venv:
+        venv_python = current / ".venv" / "bin" / "python"
         venv_python.parent.mkdir(parents=True)
         venv_python.write_text("", encoding="utf-8")
-        (bot_dir / "current").symlink_to(
-            release_dir, target_is_directory=True
-        )
     return bot_dir
 
 
-def test_expand_command_python3_means_venv_and_release_script(
+def test_expand_command_python3_means_venv_and_current_script(
     tmp_path: Path,
 ) -> None:
     from botmgr.launcher import expand_command
 
     bot_dir = _bot_dir(tmp_path)
     expanded = expand_command(bot_dir, ("python3", "main.py", "--flag"))
-    assert expanded[0].endswith("venvs/20261127T010203-ab12/bin/python")
+    assert expanded[0].endswith("current/.venv/bin/python")
     assert expanded[1].endswith("current/main.py")
     assert expanded[2] == "--flag"
     # Idempotent: expanding the expanded form changes nothing.
     assert expand_command(bot_dir, expanded) == expanded
 
 
-def test_expand_command_data_script_wins_over_release(tmp_path: Path) -> None:
-    from botmgr.launcher import expand_command
-
-    bot_dir = _bot_dir(tmp_path)
-    (bot_dir / "data" / "main.py").write_text("print('data')\n", encoding="utf-8")
-    expanded = expand_command(bot_dir, ("python3", "main.py"))
-    assert expanded[1] == str(bot_dir / "data" / "main.py")
-
-
-def test_expand_command_without_release_keeps_system_python(
+def test_expand_command_script_outside_current_is_not_resolved(
     tmp_path: Path,
 ) -> None:
     from botmgr.launcher import expand_command
 
-    bot_dir = _bot_dir(tmp_path, with_release=False)
-    (bot_dir / "data" / "main.py").write_text("print('data')\n", encoding="utf-8")
+    bot_dir = _bot_dir(tmp_path)
+    (bot_dir / "current" / "main.py").unlink()
+    archive = bot_dir / "releases" / "20261127T010203-ab12"
+    archive.mkdir(parents=True)
+    (archive / "main.py").write_text("print('archive')\n", encoding="utf-8")
+    expanded = expand_command(bot_dir, ("python3", "main.py"))
+    # Archives are history, not a script source: the relative path
+    # stays as written.
+    assert expanded[1] == "main.py"
+
+
+def test_expand_command_without_venv_keeps_system_python(
+    tmp_path: Path,
+) -> None:
+    from botmgr.launcher import expand_command
+
+    bot_dir = _bot_dir(tmp_path, with_venv=False)
     expanded = expand_command(bot_dir, ("python3", "main.py"))
     assert expanded[0] == "python3"
-    assert expanded[1] == str(bot_dir / "data" / "main.py")
+    assert expanded[1] == str(bot_dir / "current" / "main.py")
 
 
 def test_expand_command_leaves_other_commands_alone(tmp_path: Path) -> None:
@@ -241,5 +242,5 @@ def test_expand_command_module_form_expands_interpreter_only(
 
     bot_dir = _bot_dir(tmp_path)
     expanded = expand_command(bot_dir, ("python3", "-m", "http.server"))
-    assert expanded[0].endswith("venvs/20261127T010203-ab12/bin/python")
+    assert expanded[0].endswith("current/.venv/bin/python")
     assert expanded[1:] == ("-m", "http.server")

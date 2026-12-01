@@ -89,20 +89,20 @@ Everything for one bot lives under `bots/<bot>/`:
 |---|---|---|---|
 | `bots/` | manager | 0711 | traverse-only: bots cannot list each other |
 | `bots/<bot>/` | bot user | 0710 | manager group may traverse |
-| `releases/`, `venvs/` | manager | 0750 (bot group r-x) | bots can run their code, never rewrite a release |
-| `data/` | bot user | 0700 (strict) | the bot's cwd and only writable area besides logs |
+| `current/` | manager | 0770 (bot group rwx) | the bot's live tree: code, its `.venv`, runtime files; the bot's cwd |
+| `releases/` | manager | 0750 (bot group r) | archived previous states only; the bot never touches it at runtime |
 | `logs/` | bot user | 0750 (manager group r) | `console.log`, copy-truncate rotation, 5 MiB × 5 |
 
-Deploys build a new release directory plus a per-release virtualenv,
-verify the entry point's syntax in a separate process, then switch
-the `current` symlink. Two generations are kept (active + previous),
-which is what rollback uses.
+Deploys build the new state in a staging tree with its own `.venv`,
+verify the entry point's syntax in a separate process, archive the
+outgoing `current/` under `releases/` (files plus a `packages.txt`
+freeze of its environment), then swap the trees. The newest five
+archives are kept; a rollback rebuilds a chosen archive's files and
+frozen environment through the same pipeline.
 
-Panel editing works on a staged copy of the active release under
-`edit/`; committing the session publishes it as a new release, and
-the commit is refused if the active release moved on in the
-meantime. A bot with no release yet gets an empty staging area
-instead, so its first release can be written by hand in the panel;
+Panel editing works directly on `current/`; the file manager's
+zones are `current` (editable), `logs` and `releases` (read-only),
+and `current/.venv` is protected against file operations;
 a release deployed in the meantime likewise refuses the commit.
 
 ## Security design
@@ -155,7 +155,7 @@ it.
 paths, symlinks, and size bombs, in a worker process. Git clones are
 limited to https/ssh schemes with option-injection guards and the
 file protocol disabled. The web file manager is confined by a zone
-model (data/ editable; logs/ and releases/ read-only; venvs/ hidden),
+model (current/ editable; logs/ and releases/ read-only),
 never follows symlinks, re-checks the opened fd's real path, and
 writes atomically; the same validation runs independently in the
 manager and in the helper.

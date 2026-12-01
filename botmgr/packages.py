@@ -1,11 +1,12 @@
 """Per-bot extra packages: panel-installed pip packages layered on top
-of a release's requirements.txt.
+of the current tree's requirements.txt.
 
-Isolation model: a bot only ever runs from its own per-release venv
-(``venvs/<release_id>``), and pip is only ever pointed at that one
-venv's interpreter. An install for one bot therefore cannot affect
-another bot, nor another release of the same bot (a rollback keeps the
-older release's venv exactly as it was built).
+Isolation model: a bot only ever runs from the venv inside its own
+current/ tree, and pip is only ever pointed at that one venv's
+interpreter. An install for one bot therefore cannot affect another
+bot. (A rollback rebuilds the venv from the archived state's frozen
+package list, so panel installs made after that state was archived
+are not carried into it.)
 
 Specs are deliberately conservative: a distribution name, optional
 extras, and at most one version constraint. Anything that could be

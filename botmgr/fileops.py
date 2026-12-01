@@ -4,8 +4,10 @@ Used by the privileged helper's executor (and by tests through the same
 functions). The rules that keep a bot — or a caller tricking the manager —
 from escaping the bot's own tree:
 
-- Zones: ``data`` (read/write), ``logs`` and ``releases`` (read-only).
-  ``venvs`` and anything else is not even listed.
+- Zones: ``current`` (read/write), ``logs`` and ``releases`` (read-only).
+  Anything else is not even listed. Inside ``current``, the ``.venv``
+  subtree is protected against writes: the live virtual environment
+  must not be breakable through file operations.
 - Relative paths only; absolute paths, NUL bytes and ``..`` components
   are rejected at the door.
 - Symlinks are never followed: any existing component of the path that is
@@ -26,8 +28,8 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-ZONES_READABLE = ("data", "logs", "releases", "edit")
-ZONES_WRITABLE = ("data", "edit")
+ZONES_READABLE = ("current", "logs", "releases")
+ZONES_WRITABLE = ("current",)
 MAX_EDIT_BYTES = 1_048_576
 MAX_READ_BYTES = 8_388_608
 MAX_PATH_CHARS = 512
@@ -65,6 +67,17 @@ def _zone_base(bot_root: Path, zone: str) -> Path:
 def _check_writable(zone: str) -> None:
     if zone not in ZONES_WRITABLE:
         raise FileOpError("read_only", f"zone {zone} is read-only")
+
+
+def _check_not_venv(zone: str, rel: str) -> None:
+    """The live venv inside current/ is rebuilt by deploys and package
+    operations; file operations must not modify it piecemeal."""
+    if zone == "current":
+        parts = _split(rel)
+        if parts and parts[0] == ".venv":
+            raise FileOpError(
+                "protected", "the virtual environment cannot be edited here"
+            )
 
 
 def _split(rel: str) -> list[str]:
@@ -173,6 +186,7 @@ def read_file(bot_root: Path, zone: str, rel: str) -> dict[str, object]:
 
 def write_file(bot_root: Path, zone: str, rel: str, content: str) -> Path:
     _check_writable(zone)
+    _check_not_venv(zone, rel)
     if not _split(rel):
         raise FileOpError("bad_path", "a file path is required")
     data = content.encode("utf-8")
@@ -196,8 +210,8 @@ def write_file(bot_root: Path, zone: str, rel: str, content: str) -> Path:
         os.close(fd)
     if target.exists():
         # An edit must not tighten or loosen the file it replaces: the
-        # temp file starts 0600, which would lock the real owner (the
-        # bot in data/, the manager in edit/) out of their own file.
+        # temp file starts 0600, which would lock the file's owner out
+        # of their own file.
         try:
             os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
         except OSError:
@@ -208,6 +222,7 @@ def write_file(bot_root: Path, zone: str, rel: str, content: str) -> Path:
 
 def make_dir(bot_root: Path, zone: str, rel: str) -> Path:
     _check_writable(zone)
+    _check_not_venv(zone, rel)
     if not _split(rel):
         raise FileOpError("bad_path", "a directory path is required")
     target = _resolve(bot_root, zone, rel)
@@ -221,6 +236,7 @@ def make_dir(bot_root: Path, zone: str, rel: str) -> Path:
 
 def delete_path(bot_root: Path, zone: str, rel: str) -> None:
     _check_writable(zone)
+    _check_not_venv(zone, rel)
     if not _split(rel):
         raise FileOpError("bad_path", "a path is required")
     target = _resolve(bot_root, zone, rel)
@@ -234,6 +250,8 @@ def delete_path(bot_root: Path, zone: str, rel: str) -> None:
 
 def rename_path(bot_root: Path, zone: str, from_rel: str, to_rel: str) -> None:
     _check_writable(zone)
+    _check_not_venv(zone, from_rel)
+    _check_not_venv(zone, to_rel)
     if not _split(from_rel) or not _split(to_rel):
         raise FileOpError("bad_path", "both paths are required")
     source = _resolve(bot_root, zone, from_rel)

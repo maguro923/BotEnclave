@@ -10,8 +10,8 @@ installation on the same host:
 - the per-bot secret stores (secrets/: systemd-creds ciphertexts,
   Fernet-encrypted .env files, metadata, webhook secrets);
 - the audit log;
-- every bot's data/ (and logs/); releases/ and venvs/ only on request,
-  since git-sourced releases can be re-fetched.
+- every bot's current/ (without its .venv) and logs/; releases/ only
+  on request, since git-sourced states can be re-fetched.
 
 A manifest with a SHA-256 per file travels inside the archive and is
 verified on restore before anything is moved into place.
@@ -81,10 +81,15 @@ def create_backup(
             shutil.copy2(source, target)
             files[arcname] = _hash_file(target)
 
-        def add_tree(source: Path, arc_prefix: str) -> None:
+        def add_tree(
+            source: Path, arc_prefix: str, *, skip_top: str | None = None
+        ) -> None:
             for path in sorted(source.rglob("*")):
+                rel = path.relative_to(source)
+                if skip_top is not None and rel.parts and rel.parts[0] == skip_top:
+                    continue
                 if path.is_file() and not path.is_symlink():
-                    add_file(path, f"{arc_prefix}/{path.relative_to(source)}")
+                    add_file(path, f"{arc_prefix}/{rel}")
 
         if (root / "botmgr.db").exists():
             _sqlite_snapshot(root / "botmgr.db", stage / "db" / "botmgr.db")
@@ -104,13 +109,20 @@ def create_backup(
             for bot_dir in sorted(bots_dir.iterdir()):
                 if not bot_dir.is_dir():
                     continue
-                for sub in ("data", "logs"):
-                    if (bot_dir / sub).is_dir():
-                        add_tree(bot_dir / sub, f"bots/{bot_dir.name}/{sub}")
-                if include_releases:
-                    for sub in ("releases", "venvs"):
-                        if (bot_dir / sub).is_dir():
-                            add_tree(bot_dir / sub, f"bots/{bot_dir.name}/{sub}")
+                # current/ is backed up without its .venv: the
+                # environment is rebuilt by the next deploy.
+                if (bot_dir / "current").is_dir():
+                    add_tree(
+                        bot_dir / "current",
+                        f"bots/{bot_dir.name}/current",
+                        skip_top=".venv",
+                    )
+                if (bot_dir / "logs").is_dir():
+                    add_tree(bot_dir / "logs", f"bots/{bot_dir.name}/logs")
+                if include_releases and (bot_dir / "releases").is_dir():
+                    add_tree(
+                        bot_dir / "releases", f"bots/{bot_dir.name}/releases"
+                    )
         manifest = {
             "format": FORMAT_VERSION,
             "created_at": time.time(),
@@ -210,8 +222,8 @@ def _reapply_layout(root: Path, warnings: list[str]) -> None:
     users, ownership and the permission model (PLAN 2.4).
 
     Restored files land owned by whoever ran the restore, with
-    umask-default modes — bots/<bot>/data would come back world-
-    readable instead of 0700, and on a fresh host the bm-<bot> users
+    umask-default modes — bots/<bot>/current would come back with the
+    wrong owner and modes, and on a fresh host the bm-<bot> users
     do not exist at all, so no bot could start. Running as root, this
     recreates the users through the helper's own executor (the same
     code that builds the layout at bot creation) and hands the file
@@ -263,21 +275,20 @@ def _reapply_layout(root: Path, warnings: list[str]) -> None:
             bot_entry = pwd.getpwnam(f"bm-{bot}")
             bot_dir = bots_dir / bot
             _fix_contents(
-                bot_dir / "data", bot_entry.pw_uid, bot_entry.pw_gid, 0o700, 0o600
+                bot_dir / "current",
+                root_stat.st_uid,
+                bot_entry.pw_gid,
+                0o770,
+                0o660,
             )
             logs = bot_dir / "logs"
             logs_gid = logs.stat().st_gid if logs.exists() else bot_entry.pw_gid
             _fix_contents(logs, bot_entry.pw_uid, logs_gid, 0o750, 0o640)
             releases = bot_dir / "releases"
             if releases.is_dir():
-                for release in sorted(p.name for p in releases.iterdir()):
-                    try:
-                        executor.publish_release(bot, release)
-                    except Exception as exc:  # noqa: BLE001 - warn, continue
-                        warnings.append(
-                            f"release {release} of bot {bot} was not"
-                            f" re-published: {exc}"
-                        )
+                _fix_contents(
+                    releases, root_stat.st_uid, bot_entry.pw_gid, 0o750, 0o640
+                )
         except Exception as exc:  # noqa: BLE001 - warn, continue
             warnings.append(f"layout for bot {bot} was not re-applied: {exc}")
 

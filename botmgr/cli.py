@@ -628,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not sep:
                     parser.error(f"--env expects KEY=VALUE, got {pair!r}")
                 env[key] = value
-            cwd = args.cwd or str(args.root / "bots" / args.bot / "data")
+            cwd = args.cwd or str(args.root / "bots" / args.bot / "current")
             if args.python_version is not None:
                 if not is_supported(args.python_version):
                     parser.error(

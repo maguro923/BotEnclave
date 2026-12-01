@@ -69,18 +69,16 @@ class FakeExecutor:
     def ensure_layout(self, bot: str) -> None:
         self.calls.append(("ensure_layout", (bot,)))
 
-    def publish_release(self, bot: str, release_id: str) -> None:
-        self.calls.append(("publish_release", (bot, release_id)))
+    def publish_current(self, bot: str, build_id: str) -> None:
+        self.calls.append(("publish_current", (bot, build_id)))
 
-    def point_current(self, bot: str, release_id: str) -> None:
-        self.calls.append(("point_current", (bot, release_id)))
+    def swap_current(self, bot: str, build_id: str) -> None:
+        self.calls.append(("swap_current", (bot, build_id)))
 
-    def edit_begin(self, bot: str) -> str:
-        self.calls.append(("edit_begin", (bot,)))
-        return "20261127T010203-ab12"
-
-    def edit_discard(self, bot: str) -> None:
-        self.calls.append(("edit_discard", (bot,)))
+    def archive_current(
+        self, bot: str, release_id: str, packages: str, meta: str
+    ) -> None:
+        self.calls.append(("archive_current", (bot, release_id, packages, meta)))
 
     def disk_usage(self, bot: str) -> int:
         self.calls.append(("disk_usage", (bot,)))
@@ -120,7 +118,7 @@ def helper(tmp_path: Path) -> tuple[Helper, FakeExecutor]:
 def launch_inside(tmp_path: Path) -> dict[str, object]:
     return {
         "command": ["python3", "bot.py"],
-        "cwd": str(tmp_path / "bots" / "alpha" / "data"),
+        "cwd": str(tmp_path / "bots" / "alpha" / "current"),
         "env_text": "TOKEN=x\n",
     }
 
@@ -287,32 +285,32 @@ def test_file_ops_dispatch_and_validation(
 ) -> None:
     h, fake = helper
     resp = h.handle(
-        {"op": "file_list", "bot": "sleeper", "zone": "data", "path": ""}
+        {"op": "file_list", "bot": "sleeper", "zone": "current", "path": ""}
     )
     assert resp["ok"] is True
     assert resp["result"]["entries"][0]["name"] == "a.txt"
     resp = h.handle(
-        {"op": "file_write", "bot": "sleeper", "zone": "data",
+        {"op": "file_write", "bot": "sleeper", "zone": "current",
          "path": "a.txt", "content": "hello"}
     )
     assert resp["ok"] is True
-    assert ("file_write", ("sleeper", "data", "a.txt", "hello")) in fake.calls
+    assert ("file_write", ("sleeper", "current", "a.txt", "hello")) in fake.calls
     # Bad zone and unknown fields are refused before the executor runs.
     resp = h.handle(
         {"op": "file_list", "bot": "sleeper", "zone": "venvs", "path": ""}
     )
     assert resp["ok"] is False
     resp = h.handle(
-        {"op": "file_list", "bot": "sleeper", "zone": "data", "path": "",
+        {"op": "file_list", "bot": "sleeper", "zone": "current", "path": "",
          "extra": 1}
     )
     assert resp["ok"] is False
     resp = h.handle(
-        {"op": "file_rename", "bot": "sleeper", "zone": "data",
+        {"op": "file_rename", "bot": "sleeper", "zone": "current",
          "path": "a.txt", "to": "b.txt"}
     )
     assert resp["ok"] is True
-    assert ("file_rename", ("sleeper", "data", "a.txt", "b.txt")) in fake.calls
+    assert ("file_rename", ("sleeper", "current", "a.txt", "b.txt")) in fake.calls
 
 
 def test_still_ours_filters_recycled_and_dead_pids() -> None:
@@ -338,7 +336,7 @@ def test_start_bot_fifo_removed_when_new_session_raises(tmp_path: Path) -> None:
 
     from botmgr.helperd import SystemExecutor
 
-    data_dir = tmp_path / "bots" / "alpha" / "data"
+    data_dir = tmp_path / "bots" / "alpha" / "current"
     data_dir.mkdir(parents=True)
     executor = SystemExecutor(tmp_path)
 
@@ -367,8 +365,8 @@ def test_system_executor_delete_bot_files(tmp_path: Path) -> None:
 
     executor = SystemExecutor(tmp_path)
     bot_dir = tmp_path / "bots" / "alpha"
-    (bot_dir / "data").mkdir(parents=True)
-    (bot_dir / "data" / "state.json").write_text("{}", encoding="utf-8")
+    (bot_dir / "current").mkdir(parents=True)
+    (bot_dir / "current" / "state.json").write_text("{}", encoding="utf-8")
     executor.delete_bot_files("alpha")
     assert not bot_dir.exists()
     executor.delete_bot_files("alpha")  # already gone: no-op, no error
@@ -389,32 +387,67 @@ def test_system_executor_delete_bot_files_refuses_symlink(tmp_path: Path) -> Non
     assert (outside / "keep.txt").exists()
 
 
-def test_publish_release_dispatch(
+def test_publish_and_swap_current_dispatch(
     helper: tuple[Helper, FakeExecutor],
 ) -> None:
     h, ex = helper
     resp = h.handle(
-        {"op": "publish_release", "bot": "alpha", "release_id": "20261127T010203-ab12"}
+        {"op": "publish_current", "bot": "alpha", "build_id": "20261127T010203-ab12"}
     )
     assert resp["ok"] is True, resp
-    assert ("publish_release", ("alpha", "20261127T010203-ab12")) in ex.calls
-    bad = h.handle(
-        {"op": "publish_release", "bot": "alpha", "release_id": "../escape"}
+    assert ("publish_current", ("alpha", "20261127T010203-ab12")) in ex.calls
+    resp = h.handle(
+        {"op": "swap_current", "bot": "alpha", "build_id": "20261127T010203-ab12"}
     )
-    assert bad["ok"] is False
+    assert resp["ok"] is True, resp
+    assert ("swap_current", ("alpha", "20261127T010203-ab12")) in ex.calls
+    for op in ("publish_current", "swap_current"):
+        bad = h.handle({"op": op, "bot": "alpha", "build_id": "../escape"})
+        assert bad["ok"] is False, op
+    # The retired ops are unknown now.
+    for op in ("publish_release", "point_current", "edit_begin", "edit_discard"):
+        resp = h.handle({"op": op, "bot": "alpha"})
+        assert resp["ok"] is False, op
 
 
-def test_edit_session_dispatch(helper: tuple[Helper, FakeExecutor]) -> None:
+def test_archive_current_dispatch(
+    helper: tuple[Helper, FakeExecutor],
+) -> None:
     h, ex = helper
-    resp = h.handle({"op": "edit_begin", "bot": "alpha"})
+    resp = h.handle(
+        {
+            "op": "archive_current",
+            "bot": "alpha",
+            "release_id": "20261127T010203-ab12",
+            "packages": "requests==2.32\n",
+            "meta": "{}",
+        }
+    )
     assert resp["ok"] is True, resp
-    assert resp["result"] == {"base_release_id": "20261127T010203-ab12"}
-    resp = h.handle({"op": "edit_discard", "bot": "alpha"})
-    assert resp["ok"] is True, resp
-    assert ("edit_begin", ("alpha",)) in ex.calls
-    assert ("edit_discard", ("alpha",)) in ex.calls
-    bad = h.handle({"op": "edit_begin", "bot": "alpha", "extra": 1})
+    assert (
+        "archive_current",
+        ("alpha", "20261127T010203-ab12", "requests==2.32\n", "{}"),
+    ) in ex.calls
+    bad = h.handle(
+        {
+            "op": "archive_current",
+            "bot": "alpha",
+            "release_id": "../escape",
+            "packages": "",
+            "meta": "{}",
+        }
+    )
     assert bad["ok"] is False
+    oversized = h.handle(
+        {
+            "op": "archive_current",
+            "bot": "alpha",
+            "release_id": "20261127T010203-ab12",
+            "packages": "x" * 300_000,
+            "meta": "{}",
+        }
+    )
+    assert oversized["ok"] is False
 
 
 def test_validate_release_id() -> None:
@@ -426,41 +459,58 @@ def test_validate_release_id() -> None:
             validate_release_id(bad)
 
 
-def test_point_current_dispatch(
-    helper: tuple[Helper, FakeExecutor],
-) -> None:
-    h, ex = helper
-    resp = h.handle(
-        {"op": "point_current", "bot": "alpha", "release_id": "20261127T010203-ab12"}
-    )
-    assert resp["ok"] is True, resp
-    assert ("point_current", ("alpha", "20261127T010203-ab12")) in ex.calls
-    bad = h.handle(
-        {"op": "point_current", "bot": "alpha", "release_id": "../escape"}
-    )
-    assert bad["ok"] is False
+def test_system_executor_swap_current(tmp_path: Path) -> None:
+    from botmgr.helperd import SystemExecutor
+
+    build_id = "20261127T010203-ab12"
+    bot_dir = tmp_path / "bots" / "alpha"
+    current = bot_dir / "current"
+    current.mkdir(parents=True)
+    (current / "old.py").write_text("old", encoding="utf-8")
+    build = bot_dir / "releases" / f".build-{build_id}"
+    build.mkdir(parents=True)
+    (build / "new.py").write_text("new", encoding="utf-8")
+    executor = SystemExecutor(tmp_path)
+    executor.swap_current("alpha", build_id)
+    assert (current / "new.py").read_text(encoding="utf-8") == "new"
+    assert not (current / "old.py").exists()
+    assert not build.exists()
+    # A missing build is refused and the live tree stays untouched.
+    with pytest.raises(RuntimeError):
+        executor.swap_current("alpha", "20261127T020304-cd34")
+    assert (current / "new.py").exists()
 
 
-def test_system_executor_point_current(tmp_path: Path) -> None:
-    import os
-
+def test_system_executor_archive_current(tmp_path: Path) -> None:
     from botmgr.helperd import SystemExecutor
 
     release_id = "20261127T010203-ab12"
     bot_dir = tmp_path / "bots" / "alpha"
-    (bot_dir / "releases" / release_id).mkdir(parents=True)
-    executor = SystemExecutor(tmp_path)
-    executor.point_current("alpha", release_id)
     current = bot_dir / "current"
-    assert current.is_symlink()
-    assert os.readlink(current) == f"releases/{release_id}"
-    # A second switch replaces the link atomically.
-    other = "20261127T020304-cd34"
-    (bot_dir / "releases" / other).mkdir(parents=True)
-    executor.point_current("alpha", other)
-    assert os.readlink(current) == f"releases/{other}"
-    with pytest.raises(RuntimeError):
-        executor.point_current("alpha", "20261127T030405-ee56")
+    (current / ".venv" / "bin").mkdir(parents=True)
+    (current / "main.py").write_text("print(1)", encoding="utf-8")
+    (current / "state.db").write_text("runtime", encoding="utf-8")
+    (current / ".env").write_text("TOKEN=plain\n", encoding="utf-8")
+    (current / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    (bot_dir / "releases").mkdir(parents=True)
+    executor = SystemExecutor(tmp_path)
+    executor.archive_current(
+        "alpha", release_id, "requests==2.32\n", '{"entry": "main.py"}'
+    )
+    archive = bot_dir / "releases" / release_id
+    assert (archive / "main.py").read_text(encoding="utf-8") == "print(1)"
+    assert (archive / "state.db").read_text(encoding="utf-8") == "runtime"
+    assert (archive / "packages.txt").read_text(encoding="utf-8") == (
+        "requests==2.32\n"
+    )
+    assert (archive / "release.json").read_text(encoding="utf-8") == (
+        '{"entry": "main.py"}'
+    )
+    # Plaintext secrets and the environment itself are never archived.
+    assert not (archive / ".env").exists()
+    assert not (archive / ".venv").exists()
+    # The live tree is untouched by archiving.
+    assert (current / "main.py").exists()
 
 
 
@@ -602,7 +652,7 @@ def test_system_executor_shell_run_args_and_preview(tmp_path: Path) -> None:
     from botmgr.helperd import SystemExecutor
 
     executor = SystemExecutor(tmp_path)
-    data = tmp_path / "bots" / "alpha" / "data"
+    data = tmp_path / "bots" / "alpha" / "current"
     data.mkdir(parents=True)
     (data / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     calls: list[tuple[str, ...]] = []

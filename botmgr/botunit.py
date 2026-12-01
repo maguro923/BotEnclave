@@ -74,7 +74,7 @@ def start_and_wait(root: Path, bot: str, package_dir: Path) -> int:
         if candidate.exists():
             env_file = candidate
     # dotenv compatibility mode (PLAN 2.8): botunit is the process that
-    # can see the merged env in unit mode, so it writes data/.env here.
+    # can see the merged env in unit mode, so it writes current/.env here.
     launch_data = json.loads(launch_json.read_text(encoding="utf-8"))
     if launch_data.get("dotenv_mode"):
         from botmgr.launcher import config_from_json, format_env_text, parse_env_text
@@ -83,8 +83,8 @@ def start_and_wait(root: Path, bot: str, package_dir: Path) -> int:
         merged = dict(config.env)
         if env_file is not None:
             merged.update(parse_env_text(env_file.read_text(encoding="utf-8")))
-        dotenv = bot_dir / "data" / ".env"
-        tmp = bot_dir / "data" / f".env.tmp-{os.urandom(4).hex()}"
+        dotenv = bot_dir / "current" / ".env"
+        tmp = bot_dir / "current" / f".env.tmp-{os.urandom(4).hex()}"
         tmp.write_text(format_env_text(merged), encoding="utf-8")
         tmp.chmod(0o600)
         os.replace(tmp, dotenv)
