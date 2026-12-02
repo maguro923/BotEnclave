@@ -86,6 +86,39 @@ class FakeTransport:
                 str(request["meta"]), encoding="utf-8"
             )
             return {"ok": True, "result": {"archived": request["release_id"]}}
+        if op == "store_deploy_log":
+            bot_dir = self.root / "bots" / str(bot)
+            source = bot_dir / "releases" / f"{request['release_id']}.deploy.log"
+            if source.is_file():
+                (bot_dir / "logs").mkdir(parents=True, exist_ok=True)
+                source.replace(bot_dir / "logs" / source.name)
+            return {"ok": True, "result": {"stored": request["release_id"]}}
+        if op == "remove_deploy_log":
+            path = (
+                self.root / "bots" / str(bot) / "logs"
+                / f"{request['release_id']}.deploy.log"
+            )
+            path.unlink(missing_ok=True)
+            return {"ok": True, "result": {"removed": request["release_id"]}}
+        if op == "tree_fingerprint":
+            from botmgr.helperd import tree_fingerprint as _fp
+
+            target = str(request["target"])
+            bot_dir = self.root / "bots" / str(bot)
+            if target == "current":
+                tree = bot_dir / "current"
+                archive = False
+            else:
+                tree = bot_dir / "releases" / target
+                archive = True
+            return {
+                "ok": True,
+                "result": {
+                    "fingerprint": _fp(tree, archive=archive)
+                    if tree.is_dir()
+                    else None
+                },
+            }
         if op == "start_bot":
             self._pid += 1
             return {
@@ -167,6 +200,51 @@ def test_zip_deploy_pipeline_and_rollback(
     forward = deploy.rollback("alpha", second.release_id)
     assert forward.release_id == second.release_id
     assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
+
+
+def test_deploy_log_is_filed_under_logs(
+    service: tuple[DeployService, StateStore, Supervisor, Path],
+) -> None:
+    deploy, _store, _supervisor, root = service
+    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
+    result = deploy.deploy_zip("alpha", zip1, "v1.zip")
+    bot_dir = root / "bots" / "alpha"
+    log = bot_dir / "logs" / f"{result.release_id}.deploy.log"
+    assert log.is_file()
+    assert not (bot_dir / "releases" / f"{result.release_id}.deploy.log").exists()
+    assert "entry: bot.py" in deploy.deploy_log("alpha", result.release_id)
+    # A log left in the legacy location is still readable.
+    legacy = bot_dir / "releases" / "legacy.deploy.log"
+    legacy.write_text("old log\n", encoding="utf-8")
+    assert deploy.deploy_log("alpha", "legacy") == "old log"
+
+
+def test_save_release_snapshots_current(
+    service: tuple[DeployService, StateStore, Supervisor, Path],
+) -> None:
+    deploy, store, _supervisor, root = service
+    zip1 = make_zip(root / "v1.zip", {"bot.py": BOT_PY})
+    deploy.deploy_zip("alpha", zip1, "v1.zip")
+    bot_dir = root / "bots" / "alpha"
+    # No archives yet: the button applies.
+    assert deploy.save_state("alpha") == {"show": True, "reason": "no-releases"}
+    saved = deploy.save_release("alpha")
+    assert saved.source_ref == "manual"
+    assert not saved.active
+    archive = bot_dir / "releases" / saved.release_id
+    assert (archive / "bot.py").read_text(encoding="utf-8") == BOT_PY
+    assert (archive / "packages.txt").exists()
+    assert (archive / "release.json").exists()
+    # The live tree is untouched and now matches the newest archive.
+    assert (bot_dir / "current" / "bot.py").exists()
+    assert deploy.save_state("alpha") == {"show": False, "reason": "up-to-date"}
+    # An edit makes it differ again.
+    (bot_dir / "current" / "bot.py").write_text(BOT_PY + "# edited\n", encoding="utf-8")
+    assert deploy.save_state("alpha") == {"show": True, "reason": "differs"}
+    # Deleting the snapshot removes its deploy log slot as well.
+    deploy.delete_archive("alpha", saved.release_id)
+    assert not archive.exists()
+    assert store.get_release("alpha", saved.release_id) is None
 
 
 def test_gc_keeps_active_and_five_archives(

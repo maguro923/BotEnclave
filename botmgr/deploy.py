@@ -395,6 +395,26 @@ class DeployService:
     def _bot_dir(self, bot: str) -> Path:
         return self._root / "bots" / bot
 
+    def _move_deploy_log(self, bot: str, release_id: str) -> None:
+        """Best-effort: file a finished deploy's log under logs/.
+
+        The worker writes the log into releases/ (the manager-owned
+        area it can write); logs/ is bot-owned, so the move goes
+        through the helper. A failure leaves the log where it is —
+        deploy_log() reads both places — and never fails a deploy."""
+        try:
+            self._client.store_deploy_log(bot, release_id)
+        except Exception:  # noqa: BLE001, S110 - the log stays readable in releases/
+            pass
+
+    def _remove_deploy_log(self, bot: str, release_id: str) -> None:
+        """Best-effort removal of a deploy log from logs/ (the
+        manager cannot unlink inside the bot-owned directory)."""
+        try:
+            self._client.remove_deploy_log(bot, release_id)
+        except Exception:  # noqa: BLE001, S110 - GC must not fail on a leftover log
+            pass
+
     def deploy_git(
         self,
         bot: str,
@@ -529,6 +549,7 @@ class DeployService:
             proc.wait()
             # A timed-out deploy is a failed deploy: drop its remains.
             shutil.rmtree(build_dir, ignore_errors=True)
+            self._move_deploy_log(bot, release_id)
             raise DeployError("deploy worker timed out") from None
         finally:
             job_path.unlink(missing_ok=True)
@@ -536,6 +557,7 @@ class DeployService:
         if result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
             result_path.unlink(missing_ok=True)
+        self._move_deploy_log(bot, release_id)
         if proc.returncode != 0 or not result.get("ok"):
             error = str(result.get("error") or stderr.strip() or "unknown")
             # A failed build never becomes current; drop its remains.
@@ -830,6 +852,7 @@ class DeployService:
             (bot_dir / "releases" / f"{release_id}.deploy.log").unlink(
                 missing_ok=True
             )
+            self._remove_deploy_log(bot, release_id)
             self._store.delete_release(bot, release_id)
         finally:
             lock.release()
@@ -847,13 +870,64 @@ class DeployService:
             (bot_dir / "releases" / f"{record.release_id}.deploy.log").unlink(
                 missing_ok=True
             )
+            self._remove_deploy_log(bot, record.release_id)
             self._store.delete_release(bot, record.release_id)
 
     def releases(self, bot: str) -> list[ReleaseRecord]:
         return self._store.list_releases(bot)
 
+    def save_state(self, bot: str) -> dict[str, object]:
+        """Whether saving the live tree as a release is useful: it
+        differs from the newest archive, or no archive exists yet.
+        The comparison is by content fingerprint, taken through the
+        helper because the manager cannot read every file the bot
+        created in its own tree."""
+        current_fp = self._client.tree_fingerprint(bot, "current")
+        if current_fp is None:
+            return {"show": False, "reason": "no-current"}
+        archives = [r for r in self._store.list_releases(bot) if not r.active]
+        if not archives:
+            return {"show": True, "reason": "no-releases"}
+        latest = archives[0]
+        archive_fp = self._client.tree_fingerprint(bot, latest.release_id)
+        if archive_fp is None or archive_fp != current_fp:
+            return {"show": True, "reason": "differs"}
+        return {"show": False, "reason": "up-to-date"}
+
+    def save_release(self, bot: str) -> ReleaseRecord:
+        """Snapshot the live tree as a new archived release, without
+        disturbing the running state: the same freeze + copy a deploy
+        performs for the outgoing state, under a fresh release id.
+        The snapshot is a rollback target like any other archive."""
+        if not (self._bot_dir(bot) / "current").is_dir():
+            raise DeployError("there is no current tree to save")
+        lock = self._lock_for(bot)
+        if not lock.acquire(blocking=False):
+            raise DeployError(f"a deploy is already in progress for {bot}")
+        try:
+            record = ReleaseRecord(
+                bot_id=bot,
+                release_id=new_release_id(),
+                source_ref="manual",
+                created_at=time.time(),
+                active=False,
+            )
+            self._archive_current(bot, record)
+            self._gc(bot)
+            saved = self._store.get_release(bot, record.release_id)
+            if saved is None:
+                raise DeployError("the snapshot could not be recorded")
+            return saved
+        finally:
+            lock.release()
+
     def deploy_log(self, bot: str, release_id: str, max_lines: int = 200) -> str:
-        path = self._bot_dir(bot) / "releases" / f"{release_id}.deploy.log"
+        bot_dir = self._bot_dir(bot)
+        # Logs live in logs/; releases/ is the legacy location (and
+        # where a log stays if the move into logs/ failed).
+        path = bot_dir / "logs" / f"{release_id}.deploy.log"
+        if not path.exists():
+            path = bot_dir / "releases" / f"{release_id}.deploy.log"
         if not path.exists():
             return ""
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()

@@ -173,6 +173,30 @@ class FakeHelper:
                     count += 1
                     total += path.stat().st_size
             result = {"files": count, "bytes": total}
+        elif op == "store_deploy_log":
+            bot_root = self._bot_root(bot)
+            source = bot_root / "releases" / f"{request['release_id']}.deploy.log"
+            if source.is_file():
+                (bot_root / "logs").mkdir(parents=True, exist_ok=True)
+                os.replace(source, bot_root / "logs" / source.name)
+            result = {"stored": request["release_id"]}
+        elif op == "remove_deploy_log":
+            path = self._bot_root(bot) / "logs" / f"{request['release_id']}.deploy.log"
+            path.unlink(missing_ok=True)
+            result = {"removed": request["release_id"]}
+        elif op == "tree_fingerprint":
+            from botmgr.helperd import tree_fingerprint as _fp
+
+            target = str(request["target"])
+            if target == "current":
+                tree = self._bot_root(bot) / "current"
+                archive = False
+            else:
+                tree = self._bot_root(bot) / "releases" / target
+                archive = True
+            result = {
+                "fingerprint": _fp(tree, archive=archive) if tree.is_dir() else None
+            }
         elif op.startswith("file_"):
             try:
                 result = self._file_op(op, request)
@@ -1248,6 +1272,46 @@ def test_rollback_and_release_delete_api(
     assert store.get_release("alpha", second) is None
     resp = admin.delete(f"/api/bots/alpha/releases/{first}")
     assert resp.status_code == 400
+
+
+def test_release_save_api(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    assert client.get("/api/bots/alpha/releases/save-state").status_code == 401
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    resp = admin.put(
+        "/api/bots/alpha/files/content",
+        json={"zone": "current", "path": "bot.py", "content": "VALUE = 1\n"},
+    )
+    assert resp.status_code == 200, resp.text
+    # Nothing archived yet: the save button applies.
+    resp = admin.get("/api/bots/alpha/releases/save-state")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"show": True, "reason": "no-releases"}
+    resp = admin.post("/api/bots/alpha/releases/save")
+    assert resp.status_code == 200, resp.text
+    release_id = resp.json()["release_id"]
+    bot_dir = root / "bots" / "alpha"
+    archive = bot_dir / "releases" / release_id
+    assert (archive / "bot.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert (archive / "packages.txt").exists()
+    assert (archive / "release.json").exists()
+    rows = admin.get("/api/bots/alpha/releases").json()
+    saved = [r for r in rows if r["release_id"] == release_id]
+    assert saved and saved[0]["source_ref"] == "manual" and not saved[0]["active"]
+    # The live tree now matches the newest archive.
+    resp = admin.get("/api/bots/alpha/releases/save-state")
+    assert resp.json() == {"show": False, "reason": "up-to-date"}
+    # An edit makes it differ again.
+    resp = admin.put(
+        "/api/bots/alpha/files/content",
+        json={"zone": "current", "path": "bot.py", "content": "VALUE = 2\n"},
+    )
+    assert resp.status_code == 200, resp.text
+    resp = admin.get("/api/bots/alpha/releases/save-state")
+    assert resp.json() == {"show": True, "reason": "differs"}
 
 
 def test_packages_endpoints_record_extras(

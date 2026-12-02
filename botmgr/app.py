@@ -1071,6 +1071,31 @@ def create_app(config: AppConfig) -> FastAPI:
             for r in deploy_service.releases(stored.bot_id)
         ]
 
+    @app.get("/api/bots/{bot_id}/releases/save-state")
+    async def release_save_state(
+        user: User = Depends(current_user),  # type: ignore[arg-type]
+        stored: StoredBot = Depends(bot_access),
+    ) -> dict[str, object]:
+        return await run_in_threadpool(
+            deploy_service.save_state, stored.bot_id
+        )
+
+    @app.post("/api/bots/{bot_id}/releases/save")
+    async def release_save(
+        user: User = Depends(current_user),  # type: ignore[arg-type]
+        stored: StoredBot = Depends(bot_access),
+    ) -> dict[str, str]:
+        quota = guest_quota_error(user)
+        if quota is not None:
+            raise HTTPException(status_code=403, detail=quota)
+        bot = stored.bot_id
+        try:
+            record = await run_in_threadpool(deploy_service.save_release, bot)
+        except DeployError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        audit.record(user.email, "deploy.release_save", bot, f"release={record.release_id}")
+        return {"release_id": record.release_id}
+
     @app.get("/api/bots/{bot_id}/releases/{release_id}/log")
     async def release_log(
         release_id: str,
