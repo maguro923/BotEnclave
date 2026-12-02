@@ -27,6 +27,7 @@ import botmgr
 from botmgr.app import AppConfig, create_app
 
 _SMOKE_SCRIPT = Path(__file__).parent / "js" / "bot_detail_smoke.mjs"
+_STATUS_SMOKE_SCRIPT = Path(__file__).parent / "js" / "server_status_smoke.mjs"
 
 
 @pytest.fixture(scope="module")
@@ -37,6 +38,7 @@ def node_env(tmp_path_factory: pytest.TempPathFactory) -> Path:
         pytest.skip("node/npm not available for the template JS smoke test")
     work = tmp_path_factory.mktemp("jsdom")
     shutil.copy(_SMOKE_SCRIPT, work / "bot_detail_smoke.mjs")
+    shutil.copy(_STATUS_SMOKE_SCRIPT, work / "server_status_smoke.mjs")
     try:
         subprocess.run(
             [npm, "init", "-y"],
@@ -80,6 +82,36 @@ def test_bot_detail_page_scripts_run_and_tabs_switch(
     package_dir = Path(botmgr.__file__).parent
     proc = subprocess.run(
         ["node", "bot_detail_smoke.mjs", str(page_file), str(package_dir)],
+        cwd=node_env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.stdout.strip(), f"smoke script produced no output: {proc.stderr}"
+    verdict = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert verdict["ok"], verdict
+
+
+def test_server_status_page_scripts_run(node_env: Path, tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    app = create_app(
+        AppConfig(
+            root=root,
+            secret="test-secret",
+            cookie_secure=False,
+            transport_override=FakeHelper(root),
+        )
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        admin = setup_admin(client, root)
+        page = admin.get("/server-status")
+        assert page.status_code == 200, page.status_code
+    page_file = tmp_path / "status_page.html"
+    page_file.write_text(page.text, encoding="utf-8")
+    proc = subprocess.run(
+        ["node", "server_status_smoke.mjs", str(page_file)],
         cwd=node_env,
         check=False,
         capture_output=True,

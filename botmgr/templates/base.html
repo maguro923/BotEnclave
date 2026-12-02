@@ -137,6 +137,7 @@ window.apiFetch = function (url, opts) {
   <aside class="sidebar">
     <a class="brand" href="/"><span class="mark">⬢</span>BotEnclave</a>
     <nav>
+      {% if user.is_superuser %}<a href="/server-status" {% if path.startswith('/server-status') %}class="active"{% endif %}>{{ t('nav.server_status') }}</a>{% endif %}
       <a href="/" {% if path == '/' or path.startswith('/bots/') %}class="active"{% endif %}>{{ t('nav.bots') }}</a>
       <a href="/deploys" {% if path.startswith('/deploys') %}class="active"{% endif %}>{{ t('nav.deploys') }}</a>
       <a href="/audit" {% if path.startswith('/audit') %}class="active"{% endif %}>{{ t('nav.audit') }}</a>

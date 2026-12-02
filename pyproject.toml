@@ -43,6 +43,7 @@ include = ["botmgr*"]
 botmgr = [
     "templates/*.html",
     "static/vendor/xterm/*",
+    "static/vendor/chartjs/*",
     "static/vendor/codemirror/*",
     "static/vendor/codemirror/mode/*",
     "tmux.conf",

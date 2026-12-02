@@ -39,6 +39,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     WebSocket,
@@ -70,6 +71,8 @@ from botmgr.helper import (
 )
 from botmgr.helper_backend import HelperBackend
 from botmgr.helperd import BOT_NAME_RE
+from botmgr.hostmetrics import RANGES as METRIC_RANGES
+from botmgr.hostmetrics import HostMetrics
 from botmgr.i18n import STRINGS, normalize_language, translator_for
 from botmgr.launcher import LaunchConfig
 from botmgr.logtail import LogFollower, read_segment
@@ -222,6 +225,7 @@ def create_app(config: AppConfig) -> FastAPI:
         usage_sink=lambda bot, n: usage.__setitem__(bot, n),
     )
     audit = AuditLog(root / "audit.log", mirror=AuditMirror(root / "botmgr.db"))
+    host_metrics = HostMetrics(root / "botmgr.db", root)
 
     async def refresh_usage(bot: str) -> None:
         """Re-measure a bot's disk usage after an action that changed
@@ -353,16 +357,21 @@ def create_app(config: AppConfig) -> FastAPI:
             )
         task = asyncio.create_task(_watchdog_loop(watchdog, audit))
         tls_task = asyncio.create_task(_tls_rotation_loop(root, audit, client))
+        metrics_task = asyncio.create_task(_metrics_loop(host_metrics))
         app.state.lock_fd = lock_fd
         try:
             yield
         finally:
             task.cancel()
             tls_task.cancel()
+            metrics_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             with contextlib.suppress(asyncio.CancelledError):
                 await tls_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await metrics_task
+            host_metrics.close()
             store.close()
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
@@ -583,6 +592,27 @@ def create_app(config: AppConfig) -> FastAPI:
             "language": store.get_setting("language") or "en",
             "timezone": configured_tz_name(store.get_setting("timezone")),
         }
+
+    @app.get("/server-status", response_class=HTMLResponse)
+    async def server_status_page(
+        request: Request, admin: User = Depends(bundle.current_admin)  # type: ignore[arg-type]
+    ) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request,
+            "server_status.html",
+            page_context({"user": admin}),
+        )
+
+    @app.get("/api/server-status")
+    async def server_status_api(
+        admin: User = Depends(bundle.current_admin),  # type: ignore[arg-type]
+        range_key: str = Query(default="1h", alias="range"),
+    ) -> dict[str, Any]:
+        if range_key not in METRIC_RANGES:
+            raise HTTPException(status_code=400, detail="unknown range")
+        current = await run_in_threadpool(host_metrics.current)
+        series = await run_in_threadpool(host_metrics.history, range_key)
+        return {"current": current, "range": range_key, "series": series}
 
     @app.get("/api/time")
     async def time_info(
@@ -1980,6 +2010,15 @@ async def _watchdog_loop(watchdog: Watchdog, audit: AuditLog) -> None:
         for event in events:
             audit.record("system", "watchdog", "", event)
         await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
+
+
+async def _metrics_loop(metrics: HostMetrics) -> None:
+    while True:
+        try:
+            await run_in_threadpool(metrics.sample_and_store)
+        except Exception:
+            logger.exception("host metrics sampling failed")
+        await asyncio.sleep(5)
 
 
 _TLS_CHECK_INTERVAL_SECONDS = 86400.0
