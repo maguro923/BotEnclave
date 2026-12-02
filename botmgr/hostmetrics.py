@@ -60,7 +60,11 @@ _COLUMNS = (
 
 RANGES: dict[str, tuple[int, int]] = {
     # range key -> (window seconds, bucket seconds; 0 = raw samples)
-    "1h": (3600, 0),
+    # The 1-hour graph averages the raw 5-second samples into
+    # 30-second buckets: disk and network rates are bursty at 5
+    # seconds and draw as noise otherwise. Buckets below a minute
+    # aggregate the raw table, longer ones the 1-minute rollup.
+    "1h": (3600, 30),
     "24h": (86400, 60),
     "7d": (7 * 86400, 600),
     "30d": (30 * 86400, 3600),
@@ -283,6 +287,7 @@ class HostMetrics:
                     (since,),
                 ).fetchall()
             else:
+                table = "host_metrics" if bucket < 60 else "host_metrics_1min"
                 rows = self._conn.execute(
                     " SELECT CAST(ts / ? AS INTEGER) * ?, AVG(cpu), AVG(mem),"
                     " CAST(AVG(mem_used) AS INTEGER),"
@@ -290,7 +295,7 @@ class HostMetrics:
                     " AVG(disk_write), AVG(net_rx), AVG(net_tx), AVG(load1),"
                     " CAST(AVG(disk_used) AS INTEGER),"
                     " CAST(AVG(disk_total) AS INTEGER)"
-                    " FROM host_metrics_1min WHERE ts >= ? GROUP BY 1"
+                    f" FROM {table} WHERE ts >= ? GROUP BY 1"
                     " ORDER BY 1",
                     (bucket, bucket, since - bucket),
                 ).fetchall()

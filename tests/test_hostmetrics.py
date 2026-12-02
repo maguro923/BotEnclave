@@ -118,13 +118,30 @@ def _metrics(tmp_path: Path) -> HostMetrics:
 def test_store_current_and_raw_history(tmp_path: Path) -> None:
     metrics = _metrics(tmp_path)
     metrics.sample_and_store(now=1000.0)
-    metrics.sample_and_store(now=1005.0)
+    metrics.sample_and_store(now=1035.0)
     current = metrics.current()
     assert current is not None
-    assert current["ts"] == 1005.0
-    series = metrics.history("1h", now=1005.0)
-    assert series["ts"] == [1000.0, 1005.0]
+    assert current["ts"] == 1035.0
+    series = metrics.history("1h", now=1035.0)
+    # The 1-hour history averages raw samples into 30-second
+    # buckets, so timestamps are bucket starts.
+    assert series["ts"] == [990.0, 1020.0]
     assert len(series["cpu"]) == 2
+    metrics.close()
+
+
+def test_history_1h_averages_into_30s_buckets(tmp_path: Path) -> None:
+    metrics = _metrics(tmp_path)
+    base = 30 * 100000  # a 30-second boundary
+    for i in range(6):
+        metrics._conn.execute(
+            "INSERT INTO host_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (base + i * 5, float(i * 10), 0.0, 0, 1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 1),
+        )
+    metrics._conn.commit()
+    series = metrics.history("1h", now=base + 25)
+    assert series["ts"] == [float(base)]
+    assert series["cpu"] == [25.0]
     metrics.close()
 
 
