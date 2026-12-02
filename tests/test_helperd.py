@@ -84,6 +84,16 @@ class FakeExecutor:
         self.calls.append(("disk_usage", (bot,)))
         return 12345
 
+    def store_deploy_log(self, bot: str, release_id: str) -> None:
+        self.calls.append(("store_deploy_log", (bot, release_id)))
+
+    def remove_deploy_log(self, bot: str, release_id: str) -> None:
+        self.calls.append(("remove_deploy_log", (bot, release_id)))
+
+    def tree_fingerprint(self, bot: str, target: str) -> str | None:
+        self.calls.append(("tree_fingerprint", (bot, target)))
+        return "fp-deadbeef"
+
     def install_tree(self, bot: str, source: str) -> dict[str, object]:
         self.calls.append(("install_tree", (bot, source)))
         return {"files": 2, "bytes": 42}
@@ -448,6 +458,74 @@ def test_archive_current_dispatch(
         }
     )
     assert oversized["ok"] is False
+
+
+def test_deploy_log_and_fingerprint_dispatch(
+    helper: tuple[Helper, FakeExecutor],
+) -> None:
+    h, ex = helper
+    rid = "20261127T010203-ab12"
+    resp = h.handle({"op": "store_deploy_log", "bot": "alpha", "release_id": rid})
+    assert resp["ok"] is True, resp
+    assert ("store_deploy_log", ("alpha", rid)) in ex.calls
+    resp = h.handle({"op": "remove_deploy_log", "bot": "alpha", "release_id": rid})
+    assert resp["ok"] is True, resp
+    assert ("remove_deploy_log", ("alpha", rid)) in ex.calls
+    resp = h.handle({"op": "tree_fingerprint", "bot": "alpha", "target": "current"})
+    assert resp == {"ok": True, "result": {"fingerprint": "fp-deadbeef"}}
+    resp = h.handle({"op": "tree_fingerprint", "bot": "alpha", "target": rid})
+    assert resp["ok"] is True, resp
+    for op, req in (
+        ("store_deploy_log", {"release_id": "../escape"}),
+        ("remove_deploy_log", {"release_id": "../escape"}),
+        ("tree_fingerprint", {"target": "../escape"}),
+    ):
+        bad = h.handle({"op": op, "bot": "alpha", **req})
+        assert bad["ok"] is False, op
+
+
+def test_system_executor_deploy_log_ops(tmp_path: Path) -> None:
+    from botmgr.helperd import SystemExecutor
+
+    executor = SystemExecutor(tmp_path)
+    bot_dir = tmp_path / "bots" / "alpha"
+    (bot_dir / "releases").mkdir(parents=True)
+    rid = "20261127T010203-ab12"
+    (bot_dir / "releases" / f"{rid}.deploy.log").write_text("log\n", encoding="utf-8")
+    executor.store_deploy_log("alpha", rid)
+    assert (bot_dir / "logs" / f"{rid}.deploy.log").read_text(encoding="utf-8") == "log\n"
+    assert not (bot_dir / "releases" / f"{rid}.deploy.log").exists()
+    # Storing again with no source is a no-op, not an error.
+    executor.store_deploy_log("alpha", rid)
+    executor.remove_deploy_log("alpha", rid)
+    assert not (bot_dir / "logs" / f"{rid}.deploy.log").exists()
+
+
+def test_tree_fingerprint_semantics(tmp_path: Path) -> None:
+    from botmgr.helperd import tree_fingerprint
+
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "bot.py").write_text("print(1)\n", encoding="utf-8")
+    (tree / "sub" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    base = tree_fingerprint(tree, archive=False)
+    # Excluded names never take part.
+    (tree / ".venv").mkdir()
+    (tree / ".venv" / "junk.py").write_text("junk", encoding="utf-8")
+    (tree / ".env").write_text("SECRET=1", encoding="utf-8")
+    (tree / "__pycache__").mkdir()
+    (tree / "__pycache__" / "bot.cpython-313.pyc").write_bytes(b"\x00")
+    assert tree_fingerprint(tree, archive=False) == base
+    # A content change changes the fingerprint.
+    (tree / "bot.py").write_text("print(2)\n", encoding="utf-8")
+    assert tree_fingerprint(tree, archive=False) != base
+    # An archive's bookkeeping files are skipped in archive mode only.
+    (tree / "packages.txt").write_text("requests==2.32\n", encoding="utf-8")
+    (tree / "release.json").write_text("{}", encoding="utf-8")
+    assert tree_fingerprint(tree, archive=True) != tree_fingerprint(tree, archive=False)
+    edited = tree_fingerprint(tree, archive=True)
+    (tree / "packages.txt").write_text("requests==2.33\n", encoding="utf-8")
+    assert tree_fingerprint(tree, archive=True) == edited
 
 
 def test_validate_release_id() -> None:

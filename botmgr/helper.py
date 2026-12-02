@@ -194,6 +194,23 @@ class HelperClient:
         result = self._call({"op": "disk_usage", "bot": bot})
         return int(result["bytes"])
 
+    def store_deploy_log(self, bot: str, release_id: str) -> None:
+        self._call(
+            {"op": "store_deploy_log", "bot": bot, "release_id": release_id}
+        )
+
+    def remove_deploy_log(self, bot: str, release_id: str) -> None:
+        self._call(
+            {"op": "remove_deploy_log", "bot": bot, "release_id": release_id}
+        )
+
+    def tree_fingerprint(self, bot: str, target: str) -> str | None:
+        result = self._call(
+            {"op": "tree_fingerprint", "bot": bot, "target": target}
+        )
+        fingerprint = result.get("fingerprint")
+        return fingerprint if isinstance(fingerprint, str) else None
+
     def install_tree(self, bot: str, source: str) -> dict[str, int]:
         result = self._call({"op": "install_tree", "bot": bot, "source": source})
         return {"files": int(result["files"]), "bytes": int(result["bytes"])}

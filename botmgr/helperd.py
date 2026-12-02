@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -127,6 +128,9 @@ class Executor(Protocol):
     def swap_current(self, bot: str, build_id: str) -> None: ...
     def archive_current(self, bot: str, release_id: str, packages: str, meta: str) -> None: ...
     def disk_usage(self, bot: str) -> int: ...
+    def store_deploy_log(self, bot: str, release_id: str) -> None: ...
+    def remove_deploy_log(self, bot: str, release_id: str) -> None: ...
+    def tree_fingerprint(self, bot: str, target: str) -> str | None: ...
     def file_list(self, bot: str, zone: str, rel: str) -> list[dict[str, object]]: ...
     def file_read(self, bot: str, zone: str, rel: str) -> dict[str, object]: ...
     def file_write(self, bot: str, zone: str, rel: str, content: str) -> None: ...
@@ -293,6 +297,25 @@ class Helper:
             _reject_unknown_keys(request, {"op", "bot"})
             bot = validate_bot_name(request.get("bot"))
             return {"bytes": self.executor.disk_usage(bot)}
+        if op == "store_deploy_log":
+            _reject_unknown_keys(request, {"op", "bot", "release_id"})
+            bot = validate_bot_name(request.get("bot"))
+            release_id = validate_release_id(request.get("release_id"))
+            self.executor.store_deploy_log(bot, release_id)
+            return {"stored": release_id}
+        if op == "remove_deploy_log":
+            _reject_unknown_keys(request, {"op", "bot", "release_id"})
+            bot = validate_bot_name(request.get("bot"))
+            release_id = validate_release_id(request.get("release_id"))
+            self.executor.remove_deploy_log(bot, release_id)
+            return {"removed": release_id}
+        if op == "tree_fingerprint":
+            _reject_unknown_keys(request, {"op", "bot", "target"})
+            bot = validate_bot_name(request.get("bot"))
+            target = request.get("target")
+            if target != "current":
+                target = validate_release_id(target)
+            return {"fingerprint": self.executor.tree_fingerprint(bot, str(target))}
         if op == "install_tree":
             _reject_unknown_keys(request, {"op", "bot", "source"})
             bot = validate_bot_name(request.get("bot"))
@@ -616,6 +639,45 @@ class SystemExecutor:
                 if not file_path.is_symlink():
                     os.chown(file_path, manager_uid, gid, follow_symlinks=False)
                     os.chmod(file_path, 0o640, follow_symlinks=False)
+
+    def store_deploy_log(self, bot: str, release_id: str) -> None:
+        """Move a finished deploy's log from releases/ to logs/.
+
+        The deploy worker runs as the manager and writes the log next
+        to the build tree in releases/ (manager-owned); logs/ itself
+        is bot-owned, so the manager can neither create nor delete
+        files there and the move goes through here. The log stays
+        manager-owned after the move: the manager reads it back for
+        the panel, and removal is remove_deploy_log below."""
+        validate_release_id(release_id)
+        bot_dir = self.root / "bots" / bot
+        source = bot_dir / "releases" / f"{release_id}.deploy.log"
+        if not source.is_file():
+            return
+        logs_dir = bot_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(source, logs_dir / f"{release_id}.deploy.log")
+
+    def remove_deploy_log(self, bot: str, release_id: str) -> None:
+        validate_release_id(release_id)
+        path = self.root / "bots" / bot / "logs" / f"{release_id}.deploy.log"
+        path.unlink(missing_ok=True)
+
+    def tree_fingerprint(self, bot: str, target: str) -> str | None:
+        """Content fingerprint of current/ or of one archived state,
+        used to tell whether the live tree still matches the newest
+        archive. ``target`` is "current" or a release id."""
+        bot_dir = self.root / "bots" / bot
+        if target == "current":
+            tree = bot_dir / "current"
+            archive = False
+        else:
+            validate_release_id(target)
+            tree = bot_dir / "releases" / target
+            archive = True
+        if tree.is_symlink() or not tree.is_dir():
+            return None
+        return tree_fingerprint(tree, archive=archive)
 
     def delete_user(self, bot: str) -> None:
         user = username_for(bot)
@@ -1306,6 +1368,46 @@ class SystemExecutor:
         if unit_path.exists():
             _run(["systemctl", "stop", self._unit_name(bot)])
         return exit_code if exit_code is not None else -1
+
+
+def tree_fingerprint(tree: Path, *, archive: bool) -> str:
+    """Hash a tree's structure and file contents, with the same
+    exclusions as _copy_live_tree (venv, dotenv secrets, bytecode
+    caches and non-regular files never take part). An archive's
+    bookkeeping files (packages.txt, release.json at its root) are
+    not part of the live tree and are skipped as well. Symlinks are
+    compared by target and never followed."""
+    entries: list[tuple[str, str]] = []
+
+    def walk(directory: Path, rel: str) -> None:
+        for entry in sorted(os.scandir(directory), key=lambda e: e.name):
+            if entry.name in (".venv", ".env", "__pycache__"):
+                continue
+            if archive and not rel and entry.name in ("packages.txt", "release.json"):
+                continue
+            path = f"{rel}/{entry.name}" if rel else entry.name
+            if entry.is_symlink():
+                entries.append((path, f"L:{os.readlink(entry.path)}"))
+            elif entry.is_dir(follow_symlinks=False):
+                entries.append((path, "D"))
+                walk(Path(entry.path), path)
+            elif entry.is_file(follow_symlinks=False):
+                digest = hashlib.sha256()
+                with open(entry.path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        digest.update(chunk)
+                entries.append(
+                    (path, f"F:{entry.stat(follow_symlinks=False).st_size}:{digest.hexdigest()}")
+                )
+
+    walk(tree, "")
+    outer = hashlib.sha256()
+    for path, desc in entries:
+        outer.update(path.encode())
+        outer.update(b"\0")
+        outer.update(desc.encode())
+        outer.update(b"\n")
+    return outer.hexdigest()
 
 
 def _copy_live_tree(source: Path, target: Path) -> None:
