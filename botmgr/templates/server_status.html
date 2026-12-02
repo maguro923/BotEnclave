@@ -73,7 +73,10 @@ function fmtBytes(n) {
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return v.toFixed(1) + ' ' + units[i];
 }
-function toMBps(n) { return Math.round((n / 1048576) * 100) / 100; }
+function toMBps(n) {
+  if (n === null || n === undefined) return null;
+  return Math.round((n / 1048576) * 100) / 100;
+}
 function fmtTime(ts, range) {
   const d = new Date(ts * 1000);
   if (range === '1h' || range === '24h') {
@@ -93,7 +96,7 @@ function dataset(label, color, values) {
   return {
     label: label, data: values, borderColor: color,
     backgroundColor: color + '26', fill: true, tension: 0.25,
-    pointRadius: 0, borderWidth: 1.5,
+    pointRadius: 0, borderWidth: 1.5, spanGaps: false,
   };
 }
 function renderChart(id, labels, datasets, yTitle, yMax) {

@@ -124,9 +124,11 @@ def test_store_current_and_raw_history(tmp_path: Path) -> None:
     assert current["ts"] == 1035.0
     series = metrics.history("1h", now=1035.0)
     # The 1-hour history averages raw samples into 30-second
-    # buckets, so timestamps are bucket starts.
-    assert series["ts"] == [990.0, 1020.0]
-    assert len(series["cpu"]) == 2
+    # buckets and returns the full window grid: buckets without
+    # data are None so the chart leaves them unplotted.
+    assert len(series["ts"]) == 121
+    points = [(t, v) for t, v in zip(series["ts"], series["cpu"]) if v is not None]
+    assert [t for t, _v in points] == [990.0, 1020.0]
     metrics.close()
 
 
@@ -140,8 +142,20 @@ def test_history_1h_averages_into_30s_buckets(tmp_path: Path) -> None:
         )
     metrics._conn.commit()
     series = metrics.history("1h", now=base + 25)
-    assert series["ts"] == [float(base)]
-    assert series["cpu"] == [25.0]
+    points = [(t, v) for t, v in zip(series["ts"], series["cpu"]) if v is not None]
+    assert points == [(float(base), 25.0)]
+    metrics.close()
+
+
+def test_history_without_data_returns_null_grid(tmp_path: Path) -> None:
+    metrics = _metrics(tmp_path)
+    now = 3600.0 * 100000  # an hour boundary
+    series = metrics.history("30d", now=now)
+    assert len(series["ts"]) == 721
+    assert series["ts"][0] == now - 30 * 86400
+    assert series["ts"][-1] == now
+    assert all(v is None for v in series["cpu"])
+    assert all(v is None for v in series["net_rx"])
     metrics.close()
 
 
@@ -153,11 +167,13 @@ def test_rollup_and_prune(tmp_path: Path) -> None:
     # Next minute triggers the rollup of the completed minute.
     metrics.sample_and_store(now=base + 60)
     series = metrics.history("24h", now=base + 60)
-    assert series["ts"] == [float(base)]
+    points = [t for t, v in zip(series["ts"], series["cpu"]) if v is not None]
+    assert points == [float(base)]
     # Raw rows older than 48h are pruned on a later rollup.
     metrics.sample_and_store(now=base + 49 * 3600)
     raw = metrics.history("1h", now=base + 49 * 3600)
-    assert raw["ts"] == [float(base + 49 * 3600)]
+    points = [t for t, v in zip(raw["ts"], raw["cpu"]) if v is not None]
+    assert points == [float(base + 49 * 3600)]
     metrics.close()
 
 

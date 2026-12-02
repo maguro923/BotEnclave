@@ -301,7 +301,24 @@ class HostMetrics:
                 ).fetchall()
         keys = [c.split()[0] for c in _COLUMNS.split(", ")]
         series: dict[str, list[Any]] = {k: [] for k in keys}
-        for row in rows:
-            for key, value in zip(keys, row):
-                series[key].append(value)
+        if bucket == 0:
+            for row in rows:
+                for key, value in zip(keys, row):
+                    series[key].append(value)
+            return series
+        # Emit the full bucket grid for the window, with None where
+        # no sample exists. A series that only spans the buckets
+        # holding data would stretch that data across the whole
+        # chart and draw lines across outages; nulls leave the
+        # missing stretches unplotted instead.
+        by_ts = {float(row[0]): row for row in rows}
+        start = int(since // bucket) * bucket
+        end = int(ts_now // bucket) * bucket
+        grid_ts = start
+        while grid_ts <= end:
+            series["ts"].append(float(grid_ts))
+            row = by_ts.get(float(grid_ts))
+            for idx, key in enumerate(keys[1:], start=1):
+                series[key].append(row[idx] if row is not None else None)
+            grid_ts += bucket
         return series
