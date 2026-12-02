@@ -22,6 +22,17 @@
   The history API now returns the full bucket grid for the range
   with nulls where no data exists, and the charts leave those
   stretches unplotted.
+- Changed: deploy logs are filed under the bot's logs/ folder
+  (logs/<release-id>.deploy.log) instead of releases/. Logs left
+  in the old location remain readable.
+- Added: a "Save as release" button on the bot's Files tab,
+  shown while the live tree differs from the newest archived
+  release (or none exists yet). It snapshots current/ into
+  releases/ as a manual release that can be rolled back to or
+  deleted like any other archive.
+- Changed: the file manager's new-folder, new-file and rename
+  actions ask for the name in an in-page dialog instead of the
+  browser's prompt() popup.
 
 - Changed: the per-bot file layout. The split between a writable
   data/ tree and read-only releases/ (with per-release venvs/ and a
