@@ -17,6 +17,11 @@
   5-second samples into 30-second buckets. Disk and network rates
   are bursty at 5-second resolution and drew as noise; the stored
   samples and the current-value cards are unchanged.
+- Fixed: server status graphs stretched whatever data existed
+  across the whole selected range and drew lines across gaps.
+  The history API now returns the full bucket grid for the range
+  with nulls where no data exists, and the charts leave those
+  stretches unplotted.
 
 - Changed: the per-bot file layout. The split between a writable
   data/ tree and read-only releases/ (with per-release venvs/ and a
