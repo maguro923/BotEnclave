@@ -1021,7 +1021,12 @@ class SystemExecutor:
         operator shell (file tools and git are legitimate work
         there), not a sandbox, so PATH ordering — not removal — is
         the guarantee. HOME is the bot's current/ directory, the
-        same working tree the shell starts in."""
+        same working tree the shell starts in. The manager's own
+        PYTHONPATH / PYTHONHOME are explicitly removed: the tmux
+        server inherits them from the helper's environment, and with
+        them the venv's python3 would import the manager's packages
+        (the launcher strips them for the bot itself; the shell
+        needs the same hygiene)."""
         work_dir = self.root / "bots" / bot / "current"
         assignments = [f"HOME={work_dir}"]
         path_parts: list[str] = []
@@ -1040,7 +1045,15 @@ class SystemExecutor:
             assignments.append(
                 f"XDG_DATA_DIRS={extra['XDG_DATA_DIRS']}:/usr/local/share:/usr/share"
             )
-        return ["/usr/bin/env", *assignments, "/bin/sh"]
+        return [
+            "/usr/bin/env",
+            "-u",
+            "PYTHONPATH",
+            "-u",
+            "PYTHONHOME",
+            *assignments,
+            "/bin/sh",
+        ]
 
     def ensure_shell(self, bot: str) -> None:
         """Make sure the bot's tmux server has a "shell" session: an

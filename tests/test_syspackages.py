@@ -168,7 +168,9 @@ def test_list_installed_tolerates_a_broken_manifest(tmp_path: Path) -> None:
 def _shell_env(command: list[str]) -> dict[str, str]:
     assert command[0] == "/usr/bin/env"
     assert command[-1] == "/bin/sh"
-    return dict(item.split("=", 1) for item in command[1:-1])
+    # The manager's interpreter paths must not leak into the shell.
+    assert command[1:5] == ["-u", "PYTHONPATH", "-u", "PYTHONHOME"]
+    return dict(item.split("=", 1) for item in command[5:-1])
 
 
 def test_shell_command_uses_sysroot_when_present(tmp_path: Path) -> None:
