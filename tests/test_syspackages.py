@@ -165,16 +165,45 @@ def test_list_installed_tolerates_a_broken_manifest(tmp_path: Path) -> None:
 
 
 
-def test_shell_command_uses_sysroot_when_present(tmp_path: Path) -> None:
-    executor = SystemExecutor(tmp_path)
-    assert executor._shell_command("alpha") == ["/bin/sh"]
-    home = tmp_path / "bots" / "alpha"
-    _fake_sysroot(home)
-    command = executor._shell_command("alpha")
+def _shell_env(command: list[str]) -> dict[str, str]:
     assert command[0] == "/usr/bin/env"
     assert command[-1] == "/bin/sh"
-    assert any(item.startswith("PATH=") for item in command)
-    assert any(item.startswith("LD_LIBRARY_PATH=") for item in command)
+    return dict(item.split("=", 1) for item in command[1:-1])
+
+
+def test_shell_command_uses_sysroot_when_present(tmp_path: Path) -> None:
+    executor = SystemExecutor(tmp_path)
+    home = tmp_path / "bots" / "alpha"
+    _fake_sysroot(home)
+    env = _shell_env(executor._shell_command("alpha"))
+    assert "PATH" in env
+    assert "LD_LIBRARY_PATH" in env
+
+
+def test_shell_command_without_venv_or_sysroot(tmp_path: Path) -> None:
+    executor = SystemExecutor(tmp_path)
+    env = _shell_env(executor._shell_command("alpha"))
+    current = tmp_path / "bots" / "alpha" / "current"
+    assert env["HOME"] == str(current)
+    assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    assert "VIRTUAL_ENV" not in env
+
+
+def test_shell_command_prefers_the_bots_venv(tmp_path: Path) -> None:
+    executor = SystemExecutor(tmp_path)
+    home = tmp_path / "bots" / "alpha"
+    venv = home / "current" / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    env = _shell_env(executor._shell_command("alpha"))
+    assert env["VIRTUAL_ENV"] == str(venv)
+    assert env["PATH"].split(":")[0] == str(venv / "bin")
+    # With a sysroot too, the order stays venv, sysroot, host.
+    tree = _fake_sysroot(home)
+    env = _shell_env(executor._shell_command("alpha"))
+    parts = env["PATH"].split(":")
+    assert parts[0] == str(venv / "bin")
+    assert parts[1] == str(tree / "usr" / "bin")
+    assert parts[-3:] == ["/usr/local/bin", "/usr/bin", "/bin"]
 
 
 def test_apt_options_pin_state_and_skip_unused_indexes(tmp_path: Path) -> None:

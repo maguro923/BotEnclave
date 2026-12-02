@@ -1009,18 +1009,31 @@ class SystemExecutor:
                 raise RuntimeError(f"send-keys Enter failed: {proc.stderr.strip()}")
 
     def _shell_command(self, bot: str) -> list[str]:
-        """The shell session's pane command. When the bot has a
-        sysroot (system packages), the shell starts with the same
-        sysroot prefixes the launcher gives the bot itself, so tools
-        installed from the panel work interactively too."""
+        """The shell session's pane command. The shell's environment
+        mirrors the bot's own runtime so bare command names mean the
+        same thing interactively as they do for the bot: the venv's
+        bin directory comes first in PATH (with VIRTUAL_ENV set), so
+        python3 and pip resolve to the bot's venv — never to the
+        host's externally managed Python — followed by the sysroot
+        prefixes the launcher gives the bot itself, so tools
+        installed from the panel work interactively too. The host's
+        standard directories stay last: this is the bot user's own
+        operator shell (file tools and git are legitimate work
+        there), not a sandbox, so PATH ordering — not removal — is
+        the guarantee. HOME is the bot's current/ directory, the
+        same working tree the shell starts in."""
+        work_dir = self.root / "bots" / bot / "current"
+        assignments = [f"HOME={work_dir}"]
+        path_parts: list[str] = []
+        venv = work_dir / ".venv"
+        if (venv / "bin").is_dir():
+            assignments.append(f"VIRTUAL_ENV={venv}")
+            path_parts.append(str(venv / "bin"))
         extra = syspackages.env_for(syspackages.tree_dir(self.root, bot))
-        if not extra:
-            return ["/bin/sh"]
-        assignments: list[str] = []
         if "PATH" in extra:
-            assignments.append(
-                f"PATH={extra['PATH']}:/usr/local/bin:/usr/bin:/bin"
-            )
+            path_parts.append(extra["PATH"])
+        path_parts.append("/usr/local/bin:/usr/bin:/bin")
+        assignments.append(f"PATH={':'.join(path_parts)}")
         if "LD_LIBRARY_PATH" in extra:
             assignments.append(f"LD_LIBRARY_PATH={extra['LD_LIBRARY_PATH']}")
         if "XDG_DATA_DIRS" in extra:
