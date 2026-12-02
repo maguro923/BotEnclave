@@ -155,6 +155,8 @@
     <button class="secondary" id="file-up">{{ t('bot.up') }}</button>
     <button class="secondary" id="file-newdir">{{ t('bot.new_folder') }}</button>
     <button class="secondary" id="file-newfile">{{ t('bot.new_file') }}</button>
+    <button class="secondary" id="file-save-release" hidden>{{ t('bot.save_as_release') }}</button>
+    <span id="save-release-result"></span>
   </p>
   <table>
     <thead><tr><th>{{ t('bot.name_col') }}</th><th>{{ t('bot.kind') }}</th><th>{{ t('bot.size') }}</th><th>{{ t('bot.modified') }}</th><th></th></tr></thead>
@@ -232,6 +234,17 @@
   <p id="webhook-secret" style="word-break: break-all;"></p>
   <p class="muted">{{ t('bot.webhook_note').replace('{bot}', bot)|safe }}</p>
 </div>
+</div>
+
+<div id="name-modal" hidden style="position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50;">
+  <div class="card" style="max-width: 26rem; margin: 12vh auto; padding: 1rem 1.25rem;">
+    <p id="name-modal-title" style="margin-top: 0;"></p>
+    <p><input type="text" id="name-modal-input" style="width: 100%;" spellcheck="false"></p>
+    <p>
+      <button type="button" id="name-modal-ok">{{ t('common.ok') }}</button>
+      <button type="button" class="secondary" id="name-modal-cancel">{{ t('common.cancel') }}</button>
+    </p>
+  </div>
 </div>
 
 <script>
@@ -582,10 +595,58 @@ $('webhook-rotate').onclick = async () => {
 };
 loadWebhook();
 
+// -- name input modal --------------------------------------------------------------
+let nameModalResolve = null;
+function askName(title, initial) {
+  return new Promise((resolve) => {
+    nameModalResolve = resolve;
+    $('name-modal-title').textContent = title;
+    $('name-modal-input').value = initial || '';
+    $('name-modal').hidden = false;
+    $('name-modal-input').focus();
+    $('name-modal-input').select();
+  });
+}
+function closeNameModal(value) {
+  $('name-modal').hidden = true;
+  if (nameModalResolve) { const resolve = nameModalResolve; nameModalResolve = null; resolve(value); }
+}
+$('name-modal-ok').onclick = () => {
+  const value = $('name-modal-input').value.trim();
+  closeNameModal(value || null);
+};
+$('name-modal-cancel').onclick = () => closeNameModal(null);
+$('name-modal').addEventListener('click', (e) => {
+  if (e.target === $('name-modal')) closeNameModal(null);
+});
+$('name-modal-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); $('name-modal-ok').click(); }
+  if (e.key === 'Escape') closeNameModal(null);
+});
+
 // -- files -----------------------------------------------------------------------
 let filePath = '';
 const writableZone = () => $('file-zone').value === 'current';
+async function loadSaveState() {
+  try {
+    const resp = await fetch('/api/bots/' + botId + '/releases/save-state');
+    if (!resp.ok) return;
+    const data = await resp.json();
+    $('file-save-release').hidden = !data.show;
+  } catch (e) { /* the button simply stays as it was */ }
+}
+$('file-save-release').onclick = async () => {
+  $('file-save-release').disabled = true;
+  const resp = await apiFetch('/api/bots/' + botId + '/releases/save', { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  $('file-save-release').disabled = false;
+  showResult($('save-release-result'), resp.ok
+    ? window.t('bot.release_saved').replace('{id}', data.release_id)
+    : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+  if (resp.ok) { loadReleases(); loadSaveState(); }
+};
 async function loadFiles() {
+  loadSaveState();
   const zone = $('file-zone').value;
   $('file-path').textContent = '/' + filePath;
   const resp = await fetch('/api/bots/' + botId + '/files?zone=' + zone + '&path=' + encodeURIComponent(filePath));
@@ -624,7 +685,7 @@ async function loadFiles() {
       const ren = document.createElement('button');
       ren.className = 'secondary'; ren.textContent = window.t('bot.rename');
       ren.onclick = async () => {
-        const name = prompt(window.t('bot.rename_name'), entry.name);
+        const name = await askName(window.t('bot.rename_name'), entry.name);
         if (!name || name === entry.name) return;
         const from = (filePath ? filePath + '/' : '') + entry.name;
         const to = (filePath ? filePath + '/' : '') + name;
@@ -730,6 +791,7 @@ async function saveFile() {
     editorDirty = false;
     $('editor-dirty').hidden = true;
     setSaveStatus('ok');
+    loadSaveState();
     return true;
   }
   setSaveStatus('error', data.detail || String(resp.status));
@@ -748,7 +810,7 @@ $('file-up').onclick = () => {
   loadFiles();
 };
 $('file-newdir').onclick = async () => {
-  const name = prompt(window.t('bot.folder_name'));
+  const name = await askName(window.t('bot.folder_name'));
   if (!name) return;
   await apiFetch('/api/bots/' + botId + '/files/mkdir', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -757,7 +819,7 @@ $('file-newdir').onclick = async () => {
   loadFiles();
 };
 $('file-newfile').onclick = async () => {
-  const name = prompt(window.t('bot.file_name'));
+  const name = await askName(window.t('bot.file_name'));
   if (!name) return;
   await apiFetch('/api/bots/' + botId + '/files/content', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' },

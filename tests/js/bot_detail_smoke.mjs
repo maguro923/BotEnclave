@@ -45,9 +45,13 @@ const dom = new JSDOM(html, {
   pretendToBeVisual: true,
   virtualConsole: vc,
   beforeParse(window) {
-    window.fetch = (url) => {
+    window.__fetchCalls = [];
+    window.fetch = (url, options) => {
+      window.__fetchCalls.push({ url: String(url), options });
       let body = {};
-      if (String(url).includes("/releases")) body = [];
+      if (String(url).includes("/releases/save-state")) {
+        body = { show: true, reason: "differs" };
+      } else if (String(url).includes("/releases")) body = [];
       if (String(url).includes("install-log")) {
         body = { running: false, ok: null, output: "" };
       }
@@ -96,7 +100,30 @@ for (const btn of doc.querySelectorAll("[data-tab]")) {
   const panel = doc.querySelector(`[data-panel="${name}"]`);
   tabs[name] = Boolean(panel && !panel.hidden && btn.classList.contains("active"));
 }
+// The name-input modal replaces prompt(): opening "new folder"
+// shows it, OK resolves with the typed name and issues the mkdir
+// call, and the save-as-release button follows the save-state stub.
+let modal = false;
+try {
+  doc.querySelector('[data-tab="files"]').click();
+  await new Promise((r) => setTimeout(r, 300));
+  doc.getElementById("file-newdir").click();
+  await new Promise((r) => setTimeout(r, 100));
+  const box = doc.getElementById("name-modal");
+  const shown = box && !box.hidden;
+  doc.getElementById("name-modal-input").value = "newdir";
+  doc.getElementById("name-modal-ok").click();
+  await new Promise((r) => setTimeout(r, 300));
+  const mkdir = dom.window.__fetchCalls.some(
+    (c) => c.url.includes("/files/mkdir") && String(c.options?.body || "").includes("newdir"),
+  );
+  const saveBtn = doc.getElementById("file-save-release");
+  modal = Boolean(shown && box.hidden && mkdir && saveBtn && !saveBtn.hidden);
+  if (!modal) errors.push("name modal flow failed");
+} catch (e) {
+  errors.push("modal check threw: " + e.message);
+}
 const ok = errors.length === 0 && Object.values(tabs).every(Boolean);
-console.log(JSON.stringify({ ok, errors, tabs }));
+console.log(JSON.stringify({ ok, errors, tabs, modal }));
 dom.window.close();
 process.exit(ok ? 0 : 1);
