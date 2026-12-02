@@ -13,6 +13,10 @@
   administrators (guests are redirected to the bot list), and the
   bot list moved from / to /bots. The former /server-status URL
   redirects to /.
+- Changed: the server status 1-hour graph now averages the raw
+  5-second samples into 30-second buckets. Disk and network rates
+  are bursty at 5-second resolution and drew as noise; the stored
+  samples and the current-value cards are unchanged.
 
 - Changed: the per-bot file layout. The split between a writable
   data/ tree and read-only releases/ (with per-release venvs/ and a
