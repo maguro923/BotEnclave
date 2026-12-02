@@ -106,7 +106,7 @@ def test_server_status_page_scripts_run(node_env: Path, tmp_path: Path) -> None:
     )
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         admin = setup_admin(client, root)
-        page = admin.get("/server-status")
+        page = admin.get("/")
         assert page.status_code == 200, page.status_code
     page_file = tmp_path / "status_page.html"
     page_file.write_text(page.text, encoding="utf-8")

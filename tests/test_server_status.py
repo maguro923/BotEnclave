@@ -29,10 +29,14 @@ def test_server_status_page_and_api_for_admin(
 ) -> None:
     client, root = env
     admin = setup_admin(client, root)
-    page = admin.get("/server-status")
+    page = admin.get("/")
     assert page.status_code == 200
     assert "chart-cpu" in page.text
     assert "chart.umd.min.js" in page.text
+    legacy = admin.get("/server-status", follow_redirects=False)
+    assert legacy.status_code == 303
+    assert legacy.headers["location"] == "/"
+    assert admin.get("/bots").status_code == 200
     resp = admin.get("/api/server-status?range=1h")
     assert resp.status_code == 200
     data = resp.json()
@@ -48,8 +52,12 @@ def test_server_status_is_admin_only(env: tuple[TestClient, Path]) -> None:
     client, root = env
     admin = setup_admin(client, root)
     guest = invite_and_login(admin, client, "guest@example.com")
-    assert guest.get("/server-status").status_code in (400, 401, 403)
     assert guest.get("/api/server-status").status_code in (400, 401, 403)
+    # Guests land on the bot list instead of the status page.
+    resp = guest.get("/", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/bots"
+    assert guest.get("/bots").status_code == 200
     anon = TestClient(client.app, client=("127.0.0.1", 50000))  # type: ignore[arg-type]
     assert anon.get("/api/server-status").status_code in (400, 401, 403)
 
@@ -59,10 +67,11 @@ def test_nav_shows_server_status_first_for_admin(
 ) -> None:
     client, root = env
     admin = setup_admin(client, root)
-    page = admin.get("/")
+    page = admin.get("/bots")
     assert page.status_code == 200
     nav = page.text.split("<nav>", 1)[1].split("</nav>", 1)[0]
-    assert nav.index("/server-status") < nav.index("/deploys")
+    assert nav.index('href="/"') < nav.index('href="/bots"')
     guest = invite_and_login(admin, client, "guest2@example.com")
-    guest_page = guest.get("/")
-    assert "/server-status" not in guest_page.text
+    guest_page = guest.get("/bots")
+    guest_nav = guest_page.text.split("<nav>", 1)[1].split("</nav>", 1)[0]
+    assert 'href="/"' not in guest_nav

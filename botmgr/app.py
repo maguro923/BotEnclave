@@ -473,6 +473,23 @@ def create_app(config: AppConfig) -> FastAPI:
         )
 
     @app.get("/", response_class=HTMLResponse)
+    async def root_page(
+        request: Request,
+        user: User | None = Depends(current_user_optional),
+    ) -> Response:
+        if user is None:
+            if await service.count_users() == 0:
+                return RedirectResponse("/setup", status_code=303)
+            return RedirectResponse("/login", status_code=303)
+        if not user.is_superuser:
+            return RedirectResponse("/bots", status_code=303)
+        return templates.TemplateResponse(
+            request,
+            "server_status.html",
+            page_context({"user": user}),
+        )
+
+    @app.get("/bots", response_class=HTMLResponse)
     async def dashboard(
         request: Request,
         user: User | None = Depends(current_user_optional),
@@ -593,15 +610,11 @@ def create_app(config: AppConfig) -> FastAPI:
             "timezone": configured_tz_name(store.get_setting("timezone")),
         }
 
-    @app.get("/server-status", response_class=HTMLResponse)
-    async def server_status_page(
-        request: Request, admin: User = Depends(bundle.current_admin)  # type: ignore[arg-type]
-    ) -> HTMLResponse:
-        return templates.TemplateResponse(
-            request,
-            "server_status.html",
-            page_context({"user": admin}),
-        )
+    @app.get("/server-status")
+    async def server_status_redirect(
+        admin: User = Depends(bundle.current_admin),  # type: ignore[arg-type]
+    ) -> RedirectResponse:
+        return RedirectResponse("/", status_code=303)
 
     @app.get("/api/server-status")
     async def server_status_api(

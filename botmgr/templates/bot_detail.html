@@ -252,7 +252,7 @@ $('stop-btn').onclick = () => apiFetch('/api/bots/' + botId + '/stop', { method:
 $('delete-btn').onclick = async () => {
   if (!confirm(window.t('bot.delete_confirm').replace('{name}', botId))) return;
   await apiFetch('/api/bots/' + botId, { method: 'DELETE' });
-  location.href = '/';
+  location.href = '/bots';
 };
 
 // Live state from the overview stream, so the badge follows crashes and

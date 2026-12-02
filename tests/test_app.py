@@ -1083,7 +1083,7 @@ def test_settings_language_roundtrip(env: tuple[TestClient, FakeHelper, Path]) -
     assert resp.status_code == 200, resp.text
     page = admin.get("/settings")
     assert "全体設定" in page.text
-    dash = admin.get("/")
+    dash = admin.get("/bots")
     assert "あなたのBot" in dash.text
     bad = admin.post("/api/settings", json={"language": "fr"})
     assert bad.status_code == 400
@@ -1116,7 +1116,7 @@ def test_setup_language_choice_applies(env: tuple[TestClient, FakeHelper, Path])
     )
     assert resp.status_code == 200, resp.text
     admin = login(client, *ADMIN)
-    dash = admin.get("/")
+    dash = admin.get("/bots")
     assert "あなたのBot" in dash.text
     assert "admin-one" in dash.text  # username shown in the header
 
@@ -1161,7 +1161,7 @@ def test_pages_wire_complete_delete_and_live_state_badge(
     create_bot(admin, "alpha")
     # Delete is complete-only now: neither page may reference the
     # removed purge choice, and both ask for confirmation first.
-    dashboard = admin.get("/")
+    dashboard = admin.get("/bots")
     assert dashboard.status_code == 200, dashboard.text
     assert "purge" not in dashboard.text
     assert "dash.delete_confirm" in dashboard.text
