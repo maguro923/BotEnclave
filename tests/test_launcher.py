@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from botmgr.launcher import config_from_json, parse_env_text, sanitize_env
+from botmgr.launcher import (
+    LaunchConfig,
+    config_from_json,
+    parse_env_text,
+    run,
+    sanitize_env,
+    venv_env,
+)
 
 
 def test_parse_env_text_basic() -> None:
@@ -62,6 +69,45 @@ def test_sanitize_env_drops_interpreter_control_variables() -> None:
 def test_sanitize_env_provides_default_path() -> None:
     cleaned = sanitize_env({"A": "1"})
     assert cleaned["PATH"] == os.defpath
+
+
+def test_venv_env_prefers_the_bots_venv(tmp_path: Path) -> None:
+    venv = tmp_path / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    merged = venv_env({"PATH": "/usr/bin:/bin"}, tmp_path)
+    assert merged["PATH"].split(":")[0] == str(venv / "bin")
+    assert merged["VIRTUAL_ENV"] == str(venv)
+    assert merged["PATH"].endswith("/usr/bin:/bin")
+
+
+def test_venv_env_without_a_venv_is_a_no_op(tmp_path: Path) -> None:
+    env = {"PATH": "/usr/bin:/bin"}
+    assert venv_env(env, tmp_path) == env
+
+
+def test_run_puts_the_venv_first_in_the_bot_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = tmp_path / "current"
+    (current / ".venv" / "bin").mkdir(parents=True)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(os, "chdir", lambda _path: None)
+    monkeypatch.setattr(
+        os,
+        "execvpe",
+        lambda file, args, env: captured.setdefault("env", env),
+    )
+    run(
+        LaunchConfig(
+            command=("python3", "bot.py"),
+            cwd=str(current),
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    )
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["PATH"].split(":")[0] == str(current / ".venv" / "bin")
+    assert env["VIRTUAL_ENV"] == str(current / ".venv")
 
 
 def test_config_from_json_merges_env_text_and_env() -> None:

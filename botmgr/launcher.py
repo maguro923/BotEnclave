@@ -248,6 +248,22 @@ def _apply_rlimit(kind: int, value: int) -> None:
     resource.setrlimit(kind, (effective, hard))
 
 
+def venv_env(env: Mapping[str, str], cwd: Path) -> dict[str, str]:
+    """Return env with the bot's own venv first in PATH (and
+    VIRTUAL_ENV naming it), when current/ has one. The bot's
+    interpreter is already the venv's, so a bare python3 / pip in
+    one of its child processes must mean the venv too — the same
+    ordering the console shell gets — rather than the host's
+    externally managed Python."""
+    venv = cwd / ".venv"
+    if not (venv / "bin").is_dir():
+        return dict(env)
+    merged = dict(env)
+    merged["PATH"] = f"{venv / 'bin'}:{merged.get('PATH') or os.defpath}"
+    merged["VIRTUAL_ENV"] = str(venv)
+    return merged
+
+
 def run(config: LaunchConfig) -> None:
     """Replace this process with the bot. Never returns on success."""
     if not config.command:
@@ -265,6 +281,9 @@ def run(config: LaunchConfig) -> None:
     # presence can. cwd is the bot's current directory, its parent
     # the bot home.
     env = syspackages.merge_env(env, Path(config.cwd).parent)
+    # The venv's bin directory goes first, ahead of the sysroot's
+    # prefixes, mirroring the console shell's PATH.
+    env = venv_env(env, Path(config.cwd))
     os.execvpe(config.command[0], list(config.command), env)
 
 
