@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added: a Server status page (administrators only, first item in
+  the sidebar) with live charts of host CPU, memory, disk I/O and
+  network throughput. Metrics are sampled from /proc every 5
+  seconds into the existing SQLite database: raw samples are kept
+  for 48 hours and 1-minute averages for 31 days, selectable from
+  a range pulldown (1 hour / 24 hours / 7 days / 30 days). Charts
+  are drawn with Chart.js, vendored under static/vendor/chartjs.
+
 - Changed: the per-bot file layout. The split between a writable
   data/ tree and read-only releases/ (with per-release venvs/ and a
   current symlink) is replaced by a single live tree, current/,
