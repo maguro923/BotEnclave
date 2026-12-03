@@ -33,6 +33,23 @@
 - Changed: the file manager's new-folder, new-file and rename
   actions ask for the name in an in-page dialog instead of the
   browser's prompt() popup.
+- Fixed: uploads past the 50 MB cap (zip deploy and file-tree
+  uploads) cut the connection without a response, because the
+  request body was abandoned as soon as the cap was hit. The body
+  is now drained (up to a bound) and the client receives the
+  intended 413.
+- Fixed: a git clone whose ssh transport never answered held the
+  bot's deploy slot for the full 600-second command timeout. ssh
+  now runs with BatchMode and a 15-second connect timeout, and a
+  timed-out command's whole process group is killed, so no
+  grandchild (such as that ssh) outlives its deploy.
+- Fixed: password-policy rejections at setup and password change
+  returned an empty error message; they now state the reason (the
+  minimum length).
+- Changed: the READMEs no longer claim that secret values are
+  masked in log views. With the standard systemd-creds backend
+  the panel never holds the plaintext, so there is nothing it can
+  mask with; the claim did not hold for the standard setup.
 
 - Changed: the per-bot file layout. The split between a writable
   data/ tree and read-only releases/ (with per-release venvs/ and a
