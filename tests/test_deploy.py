@@ -7,6 +7,8 @@ clone is exercised through the git:// transport instead).
 from __future__ import annotations
 
 import io
+import os
+import shutil
 import subprocess
 import time
 import zipfile
@@ -139,7 +141,100 @@ class FakeTransport:
             return {"ok": True, "result": {"enabled": True}}
         if op == "set_capture":
             return {"ok": True, "result": {}}
+        if op == "build_pip":
+            err = _fake_build_pip(self.root, request)
+            if err is not None:
+                return {"ok": False, "error": "build_failed", "message": err}
+            return {"ok": True, "result": {"built": request["build_id"]}}
+        if op == "venv_pip":
+            return {"ok": True, "result": _fake_venv_pip(self.root, request)}
+        if op == "remove_build":
+            import shutil as _shutil
+
+            _shutil.rmtree(
+                self.root
+                / "bots"
+                / str(bot)
+                / "releases"
+                / f".build-{request['build_id']}",
+                ignore_errors=True,
+            )
+            return {"ok": True, "result": {"removed": request["build_id"]}}
         return {"ok": False, "error": "bad_op", "message": str(op)}
+
+
+def _fake_run_pip(python: Path, args: list[str]) -> tuple[int, str]:
+    """The fake helper runs pip in-process, as the current user (the
+    real helper runs it as the bot's OS user)."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONPATH", "PYTHONHOME")
+    }
+    proc = subprocess.run(
+        [str(python), "-m", "pip", *args, "--disable-pip-version-check"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+        env=env,
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _fake_build_pip(root: Path, request: dict[str, Any]) -> str | None:
+    bot_root = root / "bots" / str(request["bot"])
+    build = bot_root / "releases" / f".build-{request['build_id']}"
+    python = build / ".venv" / "bin" / "python"
+    steps: list[list[str]] = []
+    if request["source"] == "requirements":
+        steps.append(["install", "-r", str(build / "requirements.txt")])
+    elif request["source"] == "packages" and str(
+        request.get("packages", "")
+    ).strip():
+        req = build / ".packages.req"
+        req.write_text(str(request["packages"]), encoding="utf-8")
+        steps.append(["install", "-r", str(req)])
+    specs = [str(s) for s in request.get("specs", [])]
+    if specs:
+        steps.append(["install", *specs])
+    log_path = bot_root / "releases" / f"{request['build_id']}.deploy.log"
+    with open(log_path, "a", encoding="utf-8") as log:
+        for args in steps:
+            rc, out = _fake_run_pip(python, args)
+            log.write(out)
+            if rc != 0:
+                shutil.rmtree(build, ignore_errors=True)
+                return f"command failed ({rc}): {python}"
+    return None
+
+
+def _fake_venv_pip(root: Path, request: dict[str, Any]) -> dict[str, Any]:
+    from botmgr.packages import package_name
+
+    python = (
+        root / "bots" / str(request["bot"]) / "current" / ".venv" / "bin" / "python"
+    )
+    action = str(request["action"])
+    if not python.exists():
+        if action == "list":
+            return {"returncode": 0, "output": "[]"}
+        if action == "freeze":
+            return {"returncode": 0, "output": ""}
+        return {"returncode": 1, "output": "no virtual environment"}
+    specs = [str(s) for s in request.get("specs", [])]
+    if action == "install":
+        args = ["install", *specs]
+    elif action == "uninstall":
+        args = ["uninstall", "-y", *[package_name(s) for s in specs]]
+    elif action == "list":
+        args = ["list", "--format=json"]
+    else:
+        args = ["freeze"]
+    rc, out = _fake_run_pip(python, args)
+    if action in ("install", "uninstall"):
+        out = out[-4000:]
+    return {"returncode": rc, "output": out}
 
 
 @pytest.fixture()

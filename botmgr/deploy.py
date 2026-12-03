@@ -6,11 +6,14 @@ A bot's live state is the real directory ``current/``; ``releases/``
 holds only archived previous states (files plus a ``packages.txt``
 freeze), which is what makes a rollback possible: a rollback is a
 deploy whose source is an archive. The heavy work runs in a worker
-subprocess (``python -m botmgr.deploy``) so a hung clone or pip install
-cannot stall the manager; the worker streams its output to the state's
-deploy log and reports back through a result JSON. The manager side
-does the bookkeeping and the swap: store records, archiving, the
-supervisor's launch config, restarts, GC.
+subprocess (``python -m botmgr.deploy``) so a hung clone cannot stall
+the manager; the worker streams its output to the state's deploy log
+and reports back through a result JSON. The pip installs themselves
+run as the bot's OS user through the privileged helper (pip builds
+sdists by executing their setup code, which must never happen with
+the manager's privileges). The manager side does the bookkeeping and
+the swap: store records, archiving, the supervisor's launch config,
+restarts, GC.
 """
 
 from __future__ import annotations
@@ -43,8 +46,9 @@ MAX_ARCHIVES = 5
 MAX_ZIP_MEMBERS = 10_000
 MAX_ZIP_TOTAL_BYTES = 200 * 1024 * 1024
 # Longer than the sum of the worker's stage budgets (clone 600s +
-# compile 60s + venv 300s + pip 900s), or a slow-but-legitimate deploy
-# would be killed mid-build.
+# compile 60s + venv 300s), or a slow-but-legitimate deploy would be
+# killed mid-build. (The pip phase runs afterwards, through the
+# helper, under its own timeout.)
 WORKER_TIMEOUT_SECONDS = 2000
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
@@ -117,10 +121,11 @@ def _redact_url(url: str) -> str:
 
 
 def _child_env() -> dict[str, str]:
-    # Children (venv creation, pip) must not inherit the manager's
-    # PYTHONPATH: pip would treat the manager's own packages as
-    # already installed in the bot's venv and skip them, leaving the
-    # venv silently incomplete (see botmgr.packages.pip_env).
+    # Children (git, the venv creation) must not inherit the manager's
+    # PYTHONPATH: a child python would resolve the manager's own
+    # packages instead of its own, leaving a bot venv silently
+    # incomplete. (The helper applies the same rule to the pip runs
+    # it performs as the bot user.)
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -257,7 +262,6 @@ def build_release(job: dict[str, object]) -> dict[str, object]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as log:
         kind = job["kind"]
-        packages_file: Path | None = None
         if kind == "git":
             branch = job.get("branch")
             fetch_git(str(job["url"]), branch if isinstance(branch, str) else None, build_dir, log)
@@ -271,7 +275,6 @@ def build_release(job: dict[str, object]) -> dict[str, object]:
             if not source.is_dir():
                 raise DeployError(f"archived release missing: {source}")
             _copy_archive_tree(source, build_dir)
-            packages_file = source / "packages.txt"
             log.write(f"copied archived release from {source}\n")
         else:
             raise DeployError(f"unknown deploy kind: {kind!r}")
@@ -296,65 +299,10 @@ def build_release(job: dict[str, object]) -> dict[str, object]:
             timeout=60,
         )
         _run_logged([builder, "-m", "venv", str(venv_dir)], log, timeout=300)
-        venv_python = venv_dir / "bin" / "python"
-        if packages_file is not None:
-            frozen = (
-                packages_file.read_text(encoding="utf-8")
-                if packages_file.is_file()
-                else ""
-            )
-            if frozen.strip():
-                _run_logged(
-                    [
-                        str(venv_python),
-                        "-m",
-                        "pip",
-                        "install",
-                        "--disable-pip-version-check",
-                        "-r",
-                        str(packages_file),
-                    ],
-                    log,
-                    timeout=900,
-                )
-            else:
-                log.write("archived state had no packages; venv left bare\n")
-            return {"release_id": release_id, "entry": entry}
-        requirements = build_dir / "requirements.txt"
-        if requirements.is_file():
-            _run_logged(
-                [
-                    str(venv_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "-r",
-                    str(requirements),
-                ],
-                log,
-                timeout=900,
-            )
-        else:
-            log.write("no requirements.txt; venv left bare\n")
-        extras = job.get("extra_packages")
-        if isinstance(extras, list) and extras:
-            from botmgr.packages import validate_spec
-
-            specs = [validate_spec(str(spec)) for spec in extras]
-            _run_logged(
-                [
-                    str(venv_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    *specs,
-                ],
-                log,
-                timeout=900,
-            )
-            log.write(f"extra packages installed: {', '.join(specs)}\n")
+        # The pip installs are NOT done here: they run afterwards as
+        # the bot's OS user through the helper (DeployService calls
+        # build_pip), because pip executes sdist setup code while
+        # building, and that must never run as the manager.
     return {"release_id": release_id, "entry": entry}
 
 
@@ -426,6 +374,37 @@ class DeployService:
             self._client.remove_deploy_log(bot, release_id)
         except Exception:  # noqa: BLE001, S110 - GC must not fail on a leftover log
             pass
+
+    def _remove_build(self, bot: str, release_id: str) -> None:
+        """Best-effort removal of a build tree (after the pip phase
+        it holds bot-owned files the manager cannot fully delete)."""
+        try:
+            self._client.remove_build(bot, release_id)
+        except Exception:  # noqa: BLE001, S110 - the caller already failed the deploy
+            pass
+
+    def _build_source(
+        self, bot: str, job_spec: dict[str, object], build_dir: Path
+    ) -> tuple[str, str]:
+        """What the build's pip phase installs: an archived state's
+        frozen package list for a rollback, the tree's own
+        requirements.txt for a fresh deploy, or nothing."""
+        if job_spec.get("kind") == "release":
+            packages_file = (
+                self._bot_dir(bot)
+                / "releases"
+                / str(job_spec["source_id"])
+                / "packages.txt"
+            )
+            text = (
+                packages_file.read_text(encoding="utf-8")
+                if packages_file.is_file()
+                else ""
+            )
+            return "packages", text
+        if (build_dir / "requirements.txt").is_file():
+            return "requirements", ""
+        return "none", ""
 
     def deploy_git(
         self,
@@ -525,7 +504,6 @@ class DeployService:
             "root": str(self._root),
             "bot": bot,
             "release_id": release_id,
-            "extra_packages": self._store.list_packages(bot),
         }
         stored = self._store.get_bot(bot)
         if stored is not None and stored.python_version:
@@ -561,6 +539,7 @@ class DeployService:
             proc.wait()
             # A timed-out deploy is a failed deploy: drop its remains.
             shutil.rmtree(build_dir, ignore_errors=True)
+            self._remove_build(bot, release_id)
             self._move_deploy_log(bot, release_id)
             raise DeployError("deploy worker timed out") from None
         finally:
@@ -569,20 +548,40 @@ class DeployService:
         if result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
             result_path.unlink(missing_ok=True)
-        self._move_deploy_log(bot, release_id)
         if proc.returncode != 0 or not result.get("ok"):
             error = str(result.get("error") or stderr.strip() or "unknown")
             # A failed build never becomes current; drop its remains.
             shutil.rmtree(build_dir, ignore_errors=True)
+            self._remove_build(bot, release_id)
+            self._move_deploy_log(bot, release_id)
             raise DeployError(f"deploy failed: {error}")
         try:
-            # The worker builds as the manager; handing the tree to
-            # the bot's group needs root (a non-owner chown is EPERM),
-            # so publishing goes through the helper like every other
+            # The pip phase runs as the bot's OS user through the
+            # helper: pip builds sdists by executing their setup code,
+            # which must never happen with the manager's privileges.
+            # It appends to the same deploy log the worker wrote, so
+            # the log is only filed into logs/ after this phase.
+            from botmgr.packages import validate_spec
+
+            source, packages_text = self._build_source(bot, job_spec, build_dir)
+            specs = [
+                validate_spec(spec) for spec in self._store.list_packages(bot)
+            ]
+            self._client.build_pip(bot, release_id, source, packages_text, specs)
+        except Exception as exc:  # noqa: BLE001 - surfaced as a deploy failure
+            self._remove_build(bot, release_id)
+            self._move_deploy_log(bot, release_id)
+            raise DeployError(f"deploy failed: {exc}") from None
+        self._move_deploy_log(bot, release_id)
+        try:
+            # Publishing normalizes the tree's ownership to the
+            # manager with the bot's group; a non-owner chown is
+            # EPERM, so it goes through the helper like every other
             # privileged operation.
             self._client.publish_current(bot, release_id)
         except Exception as exc:  # noqa: BLE001 - surfaced as a deploy failure
             shutil.rmtree(build_dir, ignore_errors=True)
+            self._remove_build(bot, release_id)
             raise DeployError(f"deploy failed: publish: {exc}") from None
         entry = str(result["entry"])
         if consume_id is None:
@@ -678,10 +677,12 @@ class DeployService:
     def _archive_current(self, bot: str, record: ReleaseRecord) -> None:
         """Save the outgoing current/ as the archive of its state.
 
-        The freeze is computed here (the venv is manager-owned, so the
-        manager can run its pip); the copy itself goes through the
-        helper, because the tree also holds files the bot created at
-        runtime, which the manager may not be able to read."""
+        The freeze is computed through the helper, as the bot user:
+        the venv lives in the bot-writable current/ tree, so its
+        python must never execute with the manager's privileges. The
+        copy itself also goes through the helper, because the tree
+        holds files the bot created at runtime, which the manager may
+        not be able to read."""
         bot_dir = self._bot_dir(bot)
         current = bot_dir / "current"
         if not current.is_dir():
@@ -689,25 +690,12 @@ class DeployService:
         venv_python = current / ".venv" / "bin" / "python"
         frozen = ""
         if venv_python.exists():
-            proc = subprocess.run(
-                [
-                    str(venv_python),
-                    "-m",
-                    "pip",
-                    "freeze",
-                    "--disable-pip-version-check",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-                env=_child_env(),
-            )
-            if proc.returncode != 0:
+            returncode, output = self._client.venv_pip(bot, "freeze")
+            if returncode != 0:
                 raise DeployError(
                     "could not freeze the current environment for archiving"
                 )
-            frozen = proc.stdout
+            frozen = output
         stored = self._store.get_bot(bot)
         meta = {
             "entry": self._current_entry(bot),
