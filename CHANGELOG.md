@@ -48,6 +48,12 @@
   build-time code to the bot's account. One visible change: the
   panel's package install log now appears when the install
   finishes instead of streaming live.
+- Fixed: running pip as the bot user leaked pip's stderr
+  warnings (its cache directory is unwritable because the bot
+  user's home does not exist) into captured stdout, which
+  corrupted archived packages.txt files and emptied the panel's
+  package list. Stdout and stderr are now captured separately,
+  with stderr shown only when a command fails.
 - Fixed: a git clone whose ssh transport never answered held the
   bot's deploy slot for the full 600-second command timeout. ssh
   now runs with BatchMode and a 15-second connect timeout, and a
