@@ -44,8 +44,7 @@ offered to untrusted strangers.
   three storage backends. On systemd hosts (the standard), values are
   encrypted with systemd-creds and decrypted by PID 1 into the bot's
   unit (`LoadCredentialEncrypted`); the panel never sees the plaintext.
-  Saved values are never shown again, and known values are masked in
-  log views.
+  Saved values are never shown again.
 - **Accounts with real guardrails** — invite-only users, admin/guest
   roles with per-bot ownership enforced on every route (IDOR-tested),
   Argon2id passwords, TOTP two-factor with single-use backup codes,
