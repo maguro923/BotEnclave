@@ -38,6 +38,16 @@
   request body was abandoned as soon as the cap was hit. The body
   is now drained (up to a bound) and the client receives the
   intended 413.
+- Fixed (security): pip no longer runs with the manager's
+  privileges. pip builds sdist packages by executing their setup
+  code, so a crafted requirements.txt in a guest's deploy could
+  run arbitrary code as the manager user and read other bots'
+  files and the auth database. All pip execution — deploy builds,
+  panel package installs, and the archive freeze — now runs as
+  the bot's own OS user through the privileged helper, confining
+  build-time code to the bot's account. One visible change: the
+  panel's package install log now appears when the install
+  finishes instead of streaming live.
 - Fixed: a git clone whose ssh transport never answered held the
   bot's deploy slot for the full 600-second command timeout. ssh
   now runs with BatchMode and a 15-second connect timeout, and a
