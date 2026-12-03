@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import grp
-import hashlib
 import json
 import os
 import pwd
@@ -31,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from botmgr import fileops, procident, syspackages
+from botmgr import fileops, procident, relstore, syspackages
 from botmgr.launcher import config_from_json, format_env_text, parse_env_text
 from botmgr.procident import ProcessIdentity
 
@@ -57,7 +56,7 @@ def socket_name_for(bot: str) -> str:
     return TMUX_SOCKET_PREFIX + bot
 
 
-_RELEASE_ID_PATTERN = re.compile(r"^\d{8}T\d{6}-[0-9a-f]+$")
+_RELEASE_ID_PATTERN = re.compile(r"^(\d{8}T\d{6}-[0-9a-f]+|[0-9a-f]{16})$")
 
 
 def validate_release_id(value: object) -> str:
@@ -339,7 +338,10 @@ class Helper:
             bot = validate_bot_name(request.get("bot"))
             target = request.get("target")
             if target != "current":
-                target = validate_release_id(target)
+                if isinstance(target, str) and target.startswith(".build-"):
+                    validate_release_id(target[len(".build-"):])
+                else:
+                    target = validate_release_id(target)
             return {"fingerprint": self.executor.tree_fingerprint(bot, str(target))}
         if op == "build_pip":
             _reject_unknown_keys(
@@ -663,7 +665,7 @@ class SystemExecutor:
         user = username_for(bot)
         manager_uid = os.stat(self.root).st_uid
         bot_dir = self.root / "bots" / bot
-        for sub in ("releases", "sysroot"):
+        for sub in ("releases", "sysroot", "blobs"):
             path = bot_dir / sub
             path.mkdir(parents=True, exist_ok=True)
             _run(["chown", f"{manager_uid}:{user}", str(path)])
@@ -924,33 +926,41 @@ class SystemExecutor:
     ) -> None:
         """Archive the bot's current/ under releases/<release_id>.
 
-        The copy runs here because current/ also holds files the bot
-        created at runtime, which the manager may not be able to read.
-        The venv is not copied — the manager's freeze of it arrives as
-        ``packages`` and is stored as packages.txt, next to the
-        release metadata. current/.env (dotenv-mode plaintext secrets)
-        is never archived: secrets are regenerated from the secret
-        store at start, they do not belong in a rollback snapshot.
-        The archive is tightened to manager-only access (0750/0640):
-        nothing at runtime reads it, and a bot must not be able to
-        rewrite its own rollback history."""
+        The archive runs here because current/ also holds files the
+        bot created at runtime, which the manager may not be able to
+        read. What is stored is a manifest plus content-addressed
+        blobs (see botmgr.relstore): file contents live once in the
+        bot's blobs/ under their SHA-256, so an archive costs only
+        the bytes of the files that changed. The venv is not stored —
+        the manager's freeze of it arrives as ``packages`` and is
+        kept as packages.txt, next to the release metadata.
+        current/.env (dotenv-mode plaintext secrets) is never
+        archived: secrets are regenerated from the secret store at
+        start, they do not belong in a rollback snapshot. The archive
+        and the blobs are tightened to manager ownership (0750/0640)
+        with the bot's group allowed to read: nothing at runtime
+        reads them, and a bot must not be able to rewrite its own
+        rollback history."""
         validate_release_id(release_id)
         bot_dir = self.root / "bots" / bot
         current = bot_dir / "current"
         if current.is_symlink() or not current.is_dir():
             raise RuntimeError(f"current tree missing: {current}")
+        blobs_dir = bot_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
         target = bot_dir / "releases" / release_id
         if target.is_symlink():
             raise RuntimeError(f"refusing a symlinked archive: {target}")
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir()
-        _copy_live_tree(current, target)
+        entries, digest, _new_blobs = relstore.archive_tree(current, blobs_dir)
+        relstore.write_manifest(target, entries, digest)
         (target / "packages.txt").write_text(packages, encoding="utf-8")
         (target / "release.json").write_text(meta, encoding="utf-8")
-        # The archive belongs to the manager (so the manager can read
-        # it back for a rollback and delete it on GC) with the bot's
-        # group allowed to read; the copies were made by root and may
-        # carry any owner, so ownership is set explicitly here.
+        # The archive and the blob store belong to the manager (so
+        # the manager can read them back for a rollback); the files
+        # were made by root and may carry any owner, so ownership is
+        # set explicitly here.
         manager_uid = os.stat(self.root).st_uid
         try:
             gid = pwd.getpwnam(username_for(bot)).pw_gid
@@ -964,6 +974,13 @@ class SystemExecutor:
                 if not file_path.is_symlink():
                     os.chown(file_path, manager_uid, gid, follow_symlinks=False)
                     os.chmod(file_path, 0o640, follow_symlinks=False)
+        os.chown(blobs_dir, manager_uid, gid, follow_symlinks=False)
+        os.chmod(blobs_dir, 0o750, follow_symlinks=False)
+        for blob in blobs_dir.iterdir():
+            if blob.is_symlink() or not blob.is_file():
+                continue
+            os.chown(blob, manager_uid, gid, follow_symlinks=False)
+            os.chmod(blob, 0o640, follow_symlinks=False)
 
     def store_deploy_log(self, bot: str, release_id: str) -> None:
         """Move a finished deploy's log from releases/ to logs/.
@@ -989,20 +1006,32 @@ class SystemExecutor:
         path.unlink(missing_ok=True)
 
     def tree_fingerprint(self, bot: str, target: str) -> str | None:
-        """Content fingerprint of current/ or of one archived state,
-        used to tell whether the live tree still matches the newest
-        archive. ``target`` is "current" or a release id."""
+        """Content fingerprint of current/, of a build tree, or of
+        one archived state, used to tell whether two trees match.
+        ``target`` is "current", a ".build-<id>" tree, or a release
+        id; an archived state's fingerprint is the tree hash stored
+        in its manifest (older full-copy archives are hashed from
+        their files)."""
         bot_dir = self.root / "bots" / bot
         if target == "current":
             tree = bot_dir / "current"
-            archive = False
-        else:
-            validate_release_id(target)
+            if tree.is_symlink() or not tree.is_dir():
+                return None
+            return tree_fingerprint(tree, archive=False)
+        if target.startswith(".build-"):
+            validate_release_id(target[len(".build-"):])
             tree = bot_dir / "releases" / target
-            archive = True
+            if tree.is_symlink() or not tree.is_dir():
+                return None
+            return tree_fingerprint(tree, archive=False)
+        validate_release_id(target)
+        tree = bot_dir / "releases" / target
         if tree.is_symlink() or not tree.is_dir():
             return None
-        return tree_fingerprint(tree, archive=archive)
+        stored = relstore.manifest_tree_hash(tree)
+        if stored is not None:
+            return stored
+        return tree_fingerprint(tree, archive=True)
 
     def delete_user(self, bot: str) -> None:
         user = username_for(bot)
@@ -1697,61 +1726,15 @@ class SystemExecutor:
 
 def tree_fingerprint(tree: Path, *, archive: bool) -> str:
     """Hash a tree's structure and file contents, with the same
-    exclusions as _copy_live_tree (venv, dotenv secrets, bytecode
+    exclusions as the archive scan (venv, dotenv secrets, bytecode
     caches and non-regular files never take part). An archive's
     bookkeeping files (packages.txt, release.json at its root) are
     not part of the live tree and are skipped as well. Symlinks are
-    compared by target and never followed."""
-    entries: list[tuple[str, str]] = []
-
-    def walk(directory: Path, rel: str) -> None:
-        for entry in sorted(os.scandir(directory), key=lambda e: e.name):
-            if entry.name in (".venv", ".env", "__pycache__"):
-                continue
-            if archive and not rel and entry.name in ("packages.txt", "release.json"):
-                continue
-            path = f"{rel}/{entry.name}" if rel else entry.name
-            if entry.is_symlink():
-                entries.append((path, f"L:{os.readlink(entry.path)}"))
-            elif entry.is_dir(follow_symlinks=False):
-                entries.append((path, "D"))
-                walk(Path(entry.path), path)
-            elif entry.is_file(follow_symlinks=False):
-                digest = hashlib.sha256()
-                with open(entry.path, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        digest.update(chunk)
-                entries.append(
-                    (path, f"F:{entry.stat(follow_symlinks=False).st_size}:{digest.hexdigest()}")
-                )
-
-    walk(tree, "")
-    outer = hashlib.sha256()
-    for path, desc in entries:
-        outer.update(path.encode())
-        outer.update(b"\0")
-        outer.update(desc.encode())
-        outer.update(b"\n")
-    return outer.hexdigest()
-
-
-def _copy_live_tree(source: Path, target: Path) -> None:
-    """Copy a bot's live tree into an archive. The venv, the dotenv
-    secrets file and bytecode caches are skipped; non-regular files
-    (FIFOs, sockets) are skipped — a leftover launch FIFO must never
-    block or leak into an archive. Symlinks are recreated as-is and
-    never followed."""
-    for entry in os.scandir(source):
-        if entry.name in (".venv", ".env", "__pycache__"):
-            continue
-        dest = target / entry.name
-        if entry.is_symlink():
-            os.symlink(os.readlink(entry.path), dest)
-        elif entry.is_dir(follow_symlinks=False):
-            dest.mkdir()
-            _copy_live_tree(Path(entry.path), dest)
-        elif entry.is_file(follow_symlinks=False):
-            shutil.copy2(entry.path, dest)
+    compared by target and never followed. The scan lives in
+    botmgr.relstore so a manifest's tree hash and a live tree's
+    fingerprint always use the same canonical form."""
+    _entries, digest = relstore.scan_tree(tree, archive=archive)
+    return digest
 
 
 def _write_fifo(fifo: Path, payload: bytes, timeout: float) -> None:

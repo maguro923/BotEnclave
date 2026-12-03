@@ -741,8 +741,20 @@ def test_system_executor_archive_current(tmp_path: Path) -> None:
         "alpha", release_id, "requests==2.32\n", '{"entry": "main.py"}'
     )
     archive = bot_dir / "releases" / release_id
-    assert (archive / "main.py").read_text(encoding="utf-8") == "print(1)"
-    assert (archive / "state.db").read_text(encoding="utf-8") == "runtime"
+    # The archive is a manifest plus bookkeeping; the file contents
+    # live in the blob store under their hashes.
+    from botmgr import relstore
+
+    manifest = relstore.read_manifest(archive)
+    assert manifest is not None
+    paths = {str(e["path"]) for e in manifest["entries"]}  # type: ignore[union-attr]
+    assert paths == {"main.py", "state.db"}
+    import hashlib
+
+    main_digest = hashlib.sha256(b"print(1)").hexdigest()
+    state_digest = hashlib.sha256(b"runtime").hexdigest()
+    assert (bot_dir / "blobs" / main_digest).read_text(encoding="utf-8") == "print(1)"
+    assert (bot_dir / "blobs" / state_digest).read_text(encoding="utf-8") == "runtime"
     assert (archive / "packages.txt").read_text(encoding="utf-8") == (
         "requests==2.32\n"
     )
