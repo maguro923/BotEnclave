@@ -180,7 +180,7 @@ def build_auth_router(
                 user, body.current_password, body.new_password
             )
         except InvalidPasswordException as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+            raise HTTPException(status_code=400, detail=str(exc.reason)) from None
         if not changed:
             raise HTTPException(status_code=400, detail="current password is wrong")
         return {"status": "ok"}
@@ -346,7 +346,7 @@ def build_auth_router(
                 status_code=404, detail="setup already completed"
             ) from None
         except InvalidPasswordException as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+            raise HTTPException(status_code=400, detail=str(exc.reason)) from None
         if language_sink is not None and body.language in ("en", "ja"):
             language_sink(body.language)
         token_file.unlink(missing_ok=True)

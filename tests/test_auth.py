@@ -334,6 +334,7 @@ def test_setup_short_password_is_400_and_setup_still_possible(
         json={"token": "setup-token-123", "email": ADMIN_EMAIL, "password": "short"},
     )
     assert resp.status_code == 400
+    assert "at least 10" in resp.json()["detail"]
     do_setup(client)  # a failed attempt must not consume the setup
 
 
@@ -347,6 +348,7 @@ def test_change_password_short_password_is_400(
         json={"current_password": ADMIN_PASSWORD, "new_password": "short"},
     )
     assert resp.status_code == 400
+    assert "at least 10" in resp.json()["detail"]
 
 
 def test_lock_consumes_the_failure_count(
