@@ -184,6 +184,25 @@ class FakeHelper:
             path = self._bot_root(bot) / "logs" / f"{request['release_id']}.deploy.log"
             path.unlink(missing_ok=True)
             result = {"removed": request["release_id"]}
+        elif op == "build_pip":
+            err = self._build_pip(bot, request)
+            if err is not None:
+                return {"ok": False, "error": "build_failed", "message": err}
+            result = {"built": request["build_id"]}
+        elif op == "venv_pip":
+            python = self._bot_root(bot) / "current" / ".venv" / "bin" / "python"
+            if not python.exists() and request["action"] in ("install", "uninstall"):
+                return {
+                    "ok": False,
+                    "error": "internal",
+                    "message": "this bot has no virtual environment yet; "
+                    "deploy a release first",
+                }
+            result = self._venv_pip(python, request)
+        elif op == "remove_build":
+            build = self._bot_root(bot) / "releases" / f".build-{request['build_id']}"
+            shutil.rmtree(build, ignore_errors=True)
+            result = {"removed": request["build_id"]}
         elif op == "tree_fingerprint":
             from botmgr.helperd import tree_fingerprint as _fp
 
@@ -205,6 +224,74 @@ class FakeHelper:
         else:  # pragma: no cover - guards against protocol drift
             return {"ok": False, "error": "bad_op", "message": str(op)}
         return {"ok": True, "result": result}
+
+    def _run_fake_pip(self, python: Path, args: list[str]) -> tuple[int, str]:
+        """The fake helper runs pip in-process, as the current user
+        (the real helper runs it as the bot's OS user)."""
+        import subprocess
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("PYTHONPATH", "PYTHONHOME")
+        }
+        proc = subprocess.run(
+            [str(python), "-m", "pip", *args, "--disable-pip-version-check"],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+            env=env,
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def _build_pip(self, bot: str, request: dict[str, Any]) -> str | None:
+        bot_root = self._bot_root(bot)
+        build = bot_root / "releases" / f".build-{request['build_id']}"
+        python = build / ".venv" / "bin" / "python"
+        steps: list[list[str]] = []
+        if request["source"] == "requirements":
+            steps.append(["install", "-r", str(build / "requirements.txt")])
+        elif request["source"] == "packages" and str(
+            request.get("packages", "")
+        ).strip():
+            req = build / ".packages.req"
+            req.write_text(str(request["packages"]), encoding="utf-8")
+            steps.append(["install", "-r", str(req)])
+        specs = [str(s) for s in request.get("specs", [])]
+        if specs:
+            steps.append(["install", *specs])
+        log_path = bot_root / "releases" / f"{request['build_id']}.deploy.log"
+        with open(log_path, "a", encoding="utf-8") as log:
+            for args in steps:
+                rc, out = self._run_fake_pip(python, args)
+                log.write(out)
+                if rc != 0:
+                    shutil.rmtree(build, ignore_errors=True)
+                    return f"command failed ({rc}): {python}"
+        return None
+
+    def _venv_pip(self, python: Path, request: dict[str, Any]) -> dict[str, Any]:
+        from botmgr.packages import package_name
+
+        action = str(request["action"])
+        if not python.exists():
+            if action == "list":
+                return {"returncode": 0, "output": "[]"}
+            return {"returncode": 0, "output": ""}
+        specs = [str(s) for s in request.get("specs", [])]
+        if action == "install":
+            args = ["install", *specs]
+        elif action == "uninstall":
+            args = ["uninstall", "-y", *[package_name(s) for s in specs]]
+        elif action == "list":
+            args = ["list", "--format=json"]
+        else:
+            args = ["freeze"]
+        rc, out = self._run_fake_pip(python, args)
+        if action in ("install", "uninstall"):
+            out = out[-4000:]
+        return {"returncode": rc, "output": out}
 
     def _file_op(self, op: str, request: dict[str, Any]) -> dict[str, Any]:
         bot_root = self._bot_root(str(request["bot"]))
@@ -1330,15 +1417,19 @@ def test_packages_endpoints_record_extras(
     venv_python.parent.mkdir(parents=True, exist_ok=True)
     venv_python.write_text("", encoding="utf-8")
     monkeypatch.setattr(
-        packages, "install", lambda venv, spec, emit=None: (True, "installed ok")
+        packages,
+        "install",
+        lambda client, bot, spec, emit=None: (True, "installed ok"),
     )
     monkeypatch.setattr(
-        packages, "uninstall", lambda venv, spec, emit=None: (True, "removed ok")
+        packages,
+        "uninstall",
+        lambda client, bot, spec, emit=None: (True, "removed ok"),
     )
     monkeypatch.setattr(
         packages,
         "list_installed",
-        lambda venv: [{"name": "requests", "version": "2.32.3"}],
+        lambda client, bot: [{"name": "requests", "version": "2.32.3"}],
     )
 
     def wait_pip() -> dict:
@@ -1390,7 +1481,7 @@ def test_packages_install_accepts_a_batch(
     venv_python.write_text("", encoding="utf-8")
     installed: list[str] = []
 
-    def fake_install(venv: Path, spec: str, emit=None) -> tuple[bool, str]:
+    def fake_install(client: object, bot: str, spec: str, emit=None) -> tuple[bool, str]:
         installed.append(spec)
         return (spec != "broken-pkg", f"installed {spec}")
 

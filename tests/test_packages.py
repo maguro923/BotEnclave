@@ -56,44 +56,79 @@ def test_package_name() -> None:
         packages.package_name("--bad")
 
 
-def test_install_routes_to_the_venv_interpreter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    venv = tmp_path / "venv"
-    (venv / "bin").mkdir(parents=True)
-    (venv / "bin" / "python").touch()
-    calls: list[list[str]] = []
+class _RecordingClient:
+    """Duck-typed HelperClient: records venv_pip calls."""
 
-    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 0, "ok", "")
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, list[str] | None]] = []
 
-    monkeypatch.setattr(packages.subprocess, "run", fake_run)
-    ok, output = packages.install(venv, "requests>=2")
+    def venv_pip(
+        self, bot: str, action: str, specs: list[str] | None = None
+    ) -> tuple[int, str]:
+        self.calls.append((bot, action, specs))
+        return 0, "ok\n"
+
+
+def test_install_delegates_to_the_helper() -> None:
+    client = _RecordingClient()
+    emitted: list[str] = []
+    ok, output = packages.install(client, "alpha", "requests>=2", emit=emitted.append)  # type: ignore[arg-type]
     assert ok and output == "ok"
-    assert calls[0][0] == str(venv / "bin" / "python")
-    assert calls[0][3:] == ["install", "requests>=2", "--disable-pip-version-check"]
-    ok, _ = packages.uninstall(venv, "requests>=2")
+    assert client.calls == [("alpha", "install", ["requests>=2"])]
+    assert emitted == ["ok\n"]
+    ok, _ = packages.uninstall(client, "alpha", "requests>=2")  # type: ignore[arg-type]
     assert ok
-    assert calls[1][3:] == ["uninstall", "-y", "requests", "--disable-pip-version-check"]
+    assert client.calls[-1] == ("alpha", "uninstall", ["requests>=2"])
 
 
-def test_install_without_venv_reports_clearly(tmp_path: Path) -> None:
-    ok, output = packages.install(tmp_path / "nope", "requests")
+def test_install_without_venv_reports_clearly() -> None:
+    from botmgr.helper import HelperError
+
+    class FailingClient:
+        def venv_pip(
+            self, bot: str, action: str, specs: list[str] | None = None
+        ) -> tuple[int, str]:
+            raise HelperError(
+                "internal",
+                "this bot has no virtual environment yet; deploy a release first",
+            )
+
+    client = FailingClient()
+    ok, output = packages.install(client, "alpha", "requests")  # type: ignore[arg-type]
     assert not ok
     assert "no virtual environment" in output
-    assert packages.list_installed(tmp_path / "nope") == []
+    assert packages.list_installed(client, "alpha") == []  # type: ignore[arg-type]
 
 
-def test_list_installed_reads_pip_list(tmp_path: Path) -> None:
-    venv = tmp_path / "venv"
+def _local_client(root: Path, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    """A HelperClient talking to a real SystemExecutor in-process,
+    with the bot user resolved to the current user (no bm-* accounts
+    exist on a test machine)."""
+    import os
+    import pwd
+
+    from botmgr.helper import HelperClient
+    from botmgr.helperd import Helper, SystemExecutor
+
+    entry = pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(SystemExecutor, "_bot_entry", lambda self, bot: entry)
+    helper = Helper(root=root, executor=SystemExecutor(root))
+    return HelperClient(lambda request: helper.handle(request))
+
+
+def test_list_installed_reads_pip_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    venv = root / "bots" / "alpha" / "current" / ".venv"
+    venv.parent.mkdir(parents=True)
     subprocess.run(
         [sys.executable, "-m", "venv", str(venv)],
         check=True,
         capture_output=True,
         timeout=300,
     )
-    installed = packages.list_installed(venv)
+    installed = packages.list_installed(_local_client(root, monkeypatch), "alpha")
     names = {entry["name"].lower() for entry in installed}
     assert "pip" in names
     assert all(entry["version"] for entry in installed)
@@ -116,70 +151,4 @@ def test_split_specs(text: str, expected: list[str]) -> None:
         assert packages.validate_spec(part) == part
 
 
-def test_pip_children_never_inherit_the_manager_pythonpath(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression: the manager runs with PYTHONPATH=<its own
-    site-packages>. A pip child inheriting it sees the manager's
-    packages as installed in the bot's venv — `pip list` reports them
-    and `pip install` skips requirements they satisfy (discord.py's
-    idna was skipped exactly this way), leaving the venv incomplete.
-    """
-    import subprocess as sp
 
-    venv = tmp_path / "venv"
-    (venv / "bin").mkdir(parents=True)
-    (venv / "bin" / "python").touch()
-    seen: list[dict[str, str] | None] = []
-
-    def fake_run(argv: list[str], **kwargs: object) -> sp.CompletedProcess[str]:
-        env = kwargs.get("env")
-        seen.append(env if isinstance(env, dict) else None)
-        out = "[]" if "list" in argv else ""
-        return sp.CompletedProcess(argv, 0, out, "")
-
-    monkeypatch.setattr(packages.subprocess, "run", fake_run)
-    monkeypatch.setenv("PYTHONPATH", "/manager/site-packages")
-    monkeypatch.setenv("PYTHONHOME", "/manager")
-    assert packages.install(venv, "requests")[0] is True
-    assert packages.list_installed(venv) == []
-    assert len(seen) == 2
-    for env in seen:
-        assert env is not None
-        assert "PYTHONPATH" not in env
-        assert "PYTHONHOME" not in env
-
-
-def test_run_pip_child_resets_umask(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """pip runs from the manager process, which serves with a
-    private umask; without a reset in the child, packages installed
-    into a bot's live venv would be created 0600 and the bot could
-    not read them."""
-    import os
-
-    venv = tmp_path / "venv"
-    (venv / "bin").mkdir(parents=True)
-    (venv / "bin" / "python").write_text("", encoding="ascii")
-    captured: dict[str, object] = {}
-
-    def fake_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
-        captured.update(kwargs)
-        return subprocess.CompletedProcess(
-            args=args[0] if args else [], returncode=0, stdout="", stderr=""
-        )
-
-    monkeypatch.setattr(packages.subprocess, "run", fake_run)
-    ok, _output = packages.install(venv, "requests")
-    assert ok
-    preexec = captured["preexec_fn"]
-    assert callable(preexec)
-    previous = os.umask(0o077)
-    try:
-        preexec()  # type: ignore[operator]
-        current = os.umask(0o022)
-        os.umask(current)
-    finally:
-        os.umask(previous)
-    assert current == 0o022

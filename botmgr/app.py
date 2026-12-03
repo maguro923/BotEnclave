@@ -1174,14 +1174,13 @@ def create_app(config: AppConfig) -> FastAPI:
         return {"status": "ok"}
 
     # -- extra packages --------------------------------------------------------------
-    def _current_venv(bot: str) -> Path:
-        venv = root / "bots" / bot / "current" / ".venv"
-        if not (venv / "bin" / "python").exists():
+    def _require_venv(bot: str) -> None:
+        venv_python = root / "bots" / bot / "current" / ".venv" / "bin" / "python"
+        if not venv_python.exists():
             raise HTTPException(
                 status_code=400,
                 detail="this bot has no virtual environment yet; deploy first",
             )
-        return venv
 
     # -- package installs: background jobs with a live log ----------------------
     # Installs can run for minutes (a sysroot rebuild fetches indexes
@@ -1273,7 +1272,9 @@ def create_app(config: AppConfig) -> FastAPI:
         venv = root / "bots" / bot / "current" / ".venv"
         installed: list[dict[str, str]] = []
         if (venv / "bin" / "python").exists():
-            installed = await run_in_threadpool(packages.list_installed, venv)
+            installed = await run_in_threadpool(
+                packages.list_installed, client, bot
+            )
         return {"extras": store.list_packages(bot), "installed": installed}
 
     @app.post("/api/bots/{bot_id}/packages")
@@ -1295,12 +1296,12 @@ def create_app(config: AppConfig) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if not specs:
             raise HTTPException(status_code=400, detail="no package specified")
-        venv = _current_venv(bot)
+        _require_venv(bot)
         email = user.email
 
         def work(emit: Callable[[str], None]) -> bool:
             for spec in specs:
-                ok, output = packages.install(venv, spec, emit=emit)
+                ok, output = packages.install(client, bot, spec, emit=emit)
                 if not ok:
                     emit(f"\n{spec}: {output or 'pip install failed'}\n")
                     return False
@@ -1329,11 +1330,11 @@ def create_app(config: AppConfig) -> FastAPI:
             spec = packages.validate_spec(str(payload.get("spec", "")))
         except packages.PackageError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        venv = _current_venv(bot)
+        _require_venv(bot)
         email = user.email
 
         def work(emit: Callable[[str], None]) -> bool:
-            ok, output = packages.uninstall(venv, spec, emit=emit)
+            ok, output = packages.uninstall(client, bot, spec, emit=emit)
             if not ok:
                 emit(f"\n{output or 'pip uninstall failed'}\n")
                 return False
