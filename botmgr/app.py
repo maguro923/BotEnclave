@@ -965,10 +965,20 @@ def create_app(config: AppConfig) -> FastAPI:
         tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = tmp_dir / f"upload-{stdlib_secrets.token_hex(6)}.zip"
         data = bytearray()
+        size = 0
+        too_large = False
+        # Past the cap the body is still drained (up to a bound), so the
+        # 413 reaches the client instead of a connection cut mid-upload.
         while chunk := await file.read(65536):
-            data += chunk
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise HTTPException(status_code=413, detail="upload too large")
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                too_large = True
+            if not too_large:
+                data += chunk
+            if size > 4 * MAX_UPLOAD_BYTES:
+                break
+        if too_large:
+            raise HTTPException(status_code=413, detail="upload too large")
         await run_in_threadpool(tmp_path.write_bytes, bytes(data))
         try:
             result = await run_in_threadpool(
@@ -1036,17 +1046,27 @@ def create_app(config: AppConfig) -> FastAPI:
         stage_dir = tmp_dir / f"tree-{stdlib_secrets.token_hex(6)}"
         stage_dir.mkdir()
         total = 0
+        too_large = False
         try:
             for parts, upload in staged:
                 data = bytearray()
                 while chunk := await upload.read(65536):
-                    data += chunk
                     total += len(chunk)
                     if total > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="upload too large")
+                        too_large = True
+                    if not too_large:
+                        data += chunk
+                    if total > 4 * MAX_UPLOAD_BYTES:
+                        break
+                if too_large:
+                    if total > 4 * MAX_UPLOAD_BYTES:
+                        break
+                    continue
                 dest = stage_dir.joinpath(*parts)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 await run_in_threadpool(dest.write_bytes, bytes(data))
+            if too_large:
+                raise HTTPException(status_code=413, detail="upload too large")
             result = await run_in_threadpool(client.install_tree, bot, str(stage_dir))
         except HelperError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None

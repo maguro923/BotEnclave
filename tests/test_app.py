@@ -1816,6 +1816,32 @@ def test_upload_tree_into_data(env: tuple[TestClient, FakeHelper, Path]) -> None
     assert resp.status_code == 400
 
 
+def test_deploy_upload_over_cap_is_413(env: tuple[TestClient, FakeHelper, Path]) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    big = b"0" * (50 * 1024 * 1024 + 1024)
+    resp = admin.post(
+        "/api/bots/alpha/deploy/upload",
+        files={"file": ("big.zip", big, "application/zip")},
+    )
+    assert resp.status_code == 413
+
+
+def test_upload_tree_over_cap_is_413(env: tuple[TestClient, FakeHelper, Path]) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    big = b"0" * (50 * 1024 * 1024 + 1024)
+    resp = admin.post(
+        "/api/bots/alpha/files/upload-tree",
+        files=[("files", ("big.bin", big))],
+        data={"paths": json.dumps(["big.bin"])},
+    )
+    assert resp.status_code == 413
+    assert not (root / "bots" / "alpha" / "current" / "big.bin").exists()
+
+
 def test_console_run_file(env: tuple[TestClient, FakeHelper, Path]) -> None:
     client, fake, root = env
     admin = setup_admin(client, root)
