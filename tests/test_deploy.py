@@ -50,7 +50,7 @@ class FakeTransport:
         bot = request.get("bot")
         if op == "ensure_layout":
             bot_dir = self.root / "bots" / str(bot)
-            for sub in ("releases", "sysroot", "current"):
+            for sub in ("releases", "sysroot", "current", "blobs"):
                 (bot_dir / sub).mkdir(parents=True, exist_ok=True)
             (bot_dir / "logs").mkdir(parents=True, exist_ok=True)
             return {"ok": True, "result": {"ready": True}}
@@ -73,14 +73,16 @@ class FakeTransport:
         if op == "archive_current":
             import shutil
 
+            from botmgr import relstore
+
             bot_dir = self.root / "bots" / str(bot)
             target = bot_dir / "releases" / str(request["release_id"])
             shutil.rmtree(target, ignore_errors=True)
-
-            def ignore(_dir: str, names: list[str]) -> set[str]:
-                return {n for n in names if n in (".venv", ".env", "__pycache__")}
-
-            shutil.copytree(bot_dir / "current", target, ignore=ignore)
+            target.mkdir(parents=True)
+            entries, digest, _new = relstore.archive_tree(
+                bot_dir / "current", bot_dir / "blobs"
+            )
+            relstore.write_manifest(target, entries, digest)
             (target / "packages.txt").write_text(
                 str(request["packages"]), encoding="utf-8"
             )
@@ -103,24 +105,27 @@ class FakeTransport:
             path.unlink(missing_ok=True)
             return {"ok": True, "result": {"removed": request["release_id"]}}
         if op == "tree_fingerprint":
+            from botmgr import relstore
             from botmgr.helperd import tree_fingerprint as _fp
 
             target = str(request["target"])
             bot_dir = self.root / "bots" / str(bot)
-            if target == "current":
-                tree = bot_dir / "current"
-                archive = False
+            if target == "current" or target.startswith(".build-"):
+                tree = (
+                    bot_dir / "current"
+                    if target == "current"
+                    else bot_dir / "releases" / target
+                )
+                fingerprint = _fp(tree, archive=False) if tree.is_dir() else None
             else:
                 tree = bot_dir / "releases" / target
-                archive = True
-            return {
-                "ok": True,
-                "result": {
-                    "fingerprint": _fp(tree, archive=archive)
-                    if tree.is_dir()
-                    else None
-                },
-            }
+                stored = relstore.manifest_tree_hash(tree) if tree.is_dir() else None
+                fingerprint = (
+                    stored
+                    if stored is not None
+                    else (_fp(tree, archive=True) if tree.is_dir() else None)
+                )
+            return {"ok": True, "result": {"fingerprint": fingerprint}}
         if op == "start_bot":
             self._pid += 1
             return {
@@ -277,12 +282,17 @@ def test_zip_deploy_pipeline_and_rollback(
     second = deploy.deploy_zip("alpha", zip2, "v2.zip")
     assert second.release_id != result.release_id
     assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
-    # The outgoing state was archived with its environment freeze.
+    # The outgoing state was archived with its environment freeze:
+    # a manifest over the blob store, not a copy of the tree.
     archive = bot_dir / "releases" / result.release_id
-    assert (archive / "bot.py").read_text(encoding="utf-8") == BOT_PY
+    assert (archive / "manifest.json").exists()
     assert (archive / "packages.txt").exists()
     assert (archive / "release.json").exists()
-    assert not (archive / ".venv").exists()
+    assert not (archive / "bot.py").exists()
+    import hashlib
+
+    digest = hashlib.sha256(BOT_PY.encode()).hexdigest()
+    assert (bot_dir / "blobs" / digest).read_text(encoding="utf-8") == BOT_PY
 
     rolled = deploy.rollback("alpha", result.release_id)
     assert rolled.release_id == result.release_id
@@ -291,7 +301,7 @@ def test_zip_deploy_pipeline_and_rollback(
     # The consumed archive is gone; the state it replaced was archived
     # in turn, so the rollback can itself be undone.
     assert not archive.exists()
-    assert (bot_dir / "releases" / second.release_id / "bot.py").exists()
+    assert (bot_dir / "releases" / second.release_id / "manifest.json").exists()
     forward = deploy.rollback("alpha", second.release_id)
     assert forward.release_id == second.release_id
     assert (current / "bot.py").read_text(encoding="utf-8") == BOT_PY + "# v2\n"
@@ -327,7 +337,7 @@ def test_save_release_snapshots_current(
     assert saved.source_ref == "manual"
     assert not saved.active
     archive = bot_dir / "releases" / saved.release_id
-    assert (archive / "bot.py").read_text(encoding="utf-8") == BOT_PY
+    assert (archive / "manifest.json").exists()
     assert (archive / "packages.txt").exists()
     assert (archive / "release.json").exists()
     # The live tree is untouched and now matches the newest archive.
@@ -336,13 +346,12 @@ def test_save_release_snapshots_current(
     # An edit makes it differ again.
     (bot_dir / "current" / "bot.py").write_text(BOT_PY + "# edited\n", encoding="utf-8")
     assert deploy.save_state("alpha") == {"show": True, "reason": "differs"}
-    # Deleting the snapshot removes its deploy log slot as well.
-    deploy.delete_archive("alpha", saved.release_id)
-    assert not archive.exists()
-    assert store.get_release("alpha", saved.release_id) is None
+    # Releases cannot be deleted: the snapshot and its record stay.
+    assert store.get_release("alpha", saved.release_id) is not None
+    assert archive.exists()
 
 
-def test_gc_keeps_active_and_five_archives(
+def test_all_archives_are_kept(
     service: tuple[DeployService, StateStore, Supervisor, Path],
 ) -> None:
     deploy, store, _supervisor, root = service
@@ -350,16 +359,20 @@ def test_gc_keeps_active_and_five_archives(
     for i in range(7):
         zip_path = make_zip(root / f"v{i}.zip", {"bot.py": BOT_PY})
         ids.append(deploy.deploy_zip("alpha", zip_path, f"v{i}.zip").release_id)
+    # No archive is ever collected: all seven states remain, the
+    # active one first, and identical trees share one blob.
     records = store.list_releases("alpha")
-    assert [r.release_id for r in records] == [
-        ids[6], ids[5], ids[4], ids[3], ids[2], ids[1],
-    ]
+    assert [r.release_id for r in records] == list(reversed(ids))
     bot_dir = root / "bots" / "alpha"
-    assert not (bot_dir / "releases" / ids[0]).exists()
-    assert (bot_dir / "releases" / ids[1]).exists()
+    for rid in ids[:-1]:
+        assert (bot_dir / "releases" / rid / "manifest.json").exists()
+    import hashlib
+
+    digest = hashlib.sha256(BOT_PY.encode()).hexdigest()
+    assert [p.name for p in (bot_dir / "blobs").iterdir()] == [digest]
 
 
-def test_rollback_and_delete_archive_validation(
+def test_rollback_validation(
     service: tuple[DeployService, StateStore, Supervisor, Path],
 ) -> None:
     deploy, store, _supervisor, root = service
@@ -367,21 +380,14 @@ def test_rollback_and_delete_archive_validation(
     first = deploy.deploy_zip("alpha", zip1, "v1.zip")
     zip2 = make_zip(root / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
     second = deploy.deploy_zip("alpha", zip2, "v2.zip")
-    bot_dir = root / "bots" / "alpha"
-    # The active state is not a rollback target or deletable.
+    # The active state is not a rollback target.
     with pytest.raises(DeployError):
         deploy.rollback("alpha", second.release_id)
-    with pytest.raises(DeployError):
-        deploy.delete_archive("alpha", second.release_id)
-    # Unknown ids are refused both ways.
+    # Unknown ids are refused.
     with pytest.raises(DeployError):
         deploy.rollback("alpha", "20260101T000000-dead")
-    with pytest.raises(DeployError):
-        deploy.delete_archive("alpha", "20260101T000000-dead")
-    # Deleting an archive removes its files and its record.
-    deploy.delete_archive("alpha", first.release_id)
-    assert not (bot_dir / "releases" / first.release_id).exists()
-    assert store.get_release("alpha", first.release_id) is None
+    # Both records survive everything: releases are never deleted.
+    assert store.get_release("alpha", first.release_id) is not None
     assert store.active_release("alpha").release_id == second.release_id  # type: ignore[union-attr]
 
 
@@ -401,9 +407,14 @@ def test_manual_files_in_current_are_archived_on_deploy(
     zip2 = make_zip(root / "v2.zip", {"bot.py": BOT_PY + "# v2\n"})
     deploy.deploy_zip("alpha", zip2, "v2.zip")
     archive = bot_dir / "releases" / first.release_id
-    assert (archive / "config.yml").read_text(encoding="utf-8") == "key: value\n"
+    from botmgr import relstore
+
+    manifest = relstore.read_manifest(archive)
+    assert manifest is not None
+    paths = {str(e["path"]) for e in manifest["entries"]}  # type: ignore[union-attr]
+    assert "config.yml" in paths
     # ...except plaintext secrets, which are never archived.
-    assert not (archive / ".env").exists()
+    assert ".env" not in paths
     assert store.active_release("alpha") is not None
 
 
@@ -564,7 +575,15 @@ def test_deploy_publishes_via_helper(
     zip_path = make_zip(root / "pub.zip", {"bot.py": BOT_PY})
     result = deploy.deploy_zip("alpha", zip_path, "pub.zip")
     transport = deploy._client._transport  # type: ignore[attr-defined]
-    assert transport.published == [("alpha", result.release_id)]
+    # Publishing names the build tree by its provisional id; the
+    # release itself is recorded under its content hash.
+    assert len(transport.published) == 1
+    bot, build_id = transport.published[0]
+    assert bot == "alpha"
+    import re
+
+    assert re.fullmatch(r"\d{8}T\d{6}-[0-9a-f]+", build_id)
+    assert re.fullmatch(r"[0-9a-f]{16}", result.release_id)
 
 
 def test_fetch_git_rewrites_credentialed_remote(tmp_path: Path) -> None:

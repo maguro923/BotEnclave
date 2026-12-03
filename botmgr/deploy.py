@@ -1,19 +1,20 @@
 """Deploy pipeline (PLAN sections 2.6, 3.4): fetch, verify, build the
 new state in a staging tree with its own ``.venv``, archive the outgoing
-``current/``, swap the trees, garbage-collect old archives.
+``current/``, swap the trees.
 
 A bot's live state is the real directory ``current/``; ``releases/``
-holds only archived previous states (files plus a ``packages.txt``
-freeze), which is what makes a rollback possible: a rollback is a
-deploy whose source is an archive. The heavy work runs in a worker
-subprocess (``python -m botmgr.deploy``) so a hung clone cannot stall
-the manager; the worker streams its output to the state's deploy log
-and reports back through a result JSON. The pip installs themselves
-run as the bot's OS user through the privileged helper (pip builds
-sdists by executing their setup code, which must never happen with
-the manager's privileges). The manager side does the bookkeeping and
-the swap: store records, archiving, the supervisor's launch config,
-restarts, GC.
+holds the archived previous states, each a manifest over the bot's
+content-addressed blob store (plus a ``packages.txt`` freeze), which
+is what makes a rollback possible: a rollback is a deploy whose
+source is an archive. Archives are never deleted. The heavy work
+runs in a worker subprocess (``python -m botmgr.deploy``) so a hung
+clone cannot stall the manager; the worker streams its output to
+the state's deploy log and reports back through a result JSON. The
+pip installs themselves run as the bot's OS user through the
+privileged helper (pip builds sdists by executing their setup code,
+which must never happen with the manager's privileges). The manager
+side does the bookkeeping and the swap: store records, archiving,
+the supervisor's launch config, restarts.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
+from botmgr import relstore
 from botmgr.helper import HelperClient
 from botmgr.launcher import LaunchConfig, expand_command
 from botmgr.pythons import managed_dir, resolve_interpreter
@@ -41,8 +43,6 @@ from botmgr.store import ReleaseRecord, StateStore
 from botmgr.supervisor import Supervisor
 
 ENTRY_CANDIDATES = ("main.py", "bot.py", "app.py", "run.py")
-# Archived previous states kept per bot (the current state is separate).
-MAX_ARCHIVES = 5
 MAX_ZIP_MEMBERS = 10_000
 MAX_ZIP_TOTAL_BYTES = 200 * 1024 * 1024
 # Longer than the sum of the worker's stage budgets (clone 600s +
@@ -268,14 +268,24 @@ def build_release(job: dict[str, object]) -> dict[str, object]:
         elif kind == "zip":
             fetch_zip(Path(str(job["zip_path"])), build_dir, log)
         elif kind == "release":
-            # A rollback: the source is an archived state. Its files
-            # are copied and its environment is rebuilt from the
-            # freeze taken when the state was archived.
+            # A rollback: the source is an archived state. Its tree
+            # is rebuilt from its manifest over the blob store (each
+            # blob hash-verified on the way in) and its environment
+            # is rebuilt from the freeze taken when the state was
+            # archived.
             source = bot_dir / "releases" / str(job["source_id"])
             if not source.is_dir():
                 raise DeployError(f"archived release missing: {source}")
-            _copy_archive_tree(source, build_dir)
-            log.write(f"copied archived release from {source}\n")
+            if (source / "manifest.json").is_file():
+                try:
+                    relstore.materialize(source, bot_dir / "blobs", build_dir)
+                except (TypeError, ValueError) as exc:
+                    raise DeployError(f"archived release is damaged: {exc}") from None
+                log.write(f"materialized archived release from {source}\n")
+            else:
+                # An archive written before manifests existed.
+                _copy_archive_tree(source, build_dir)
+                log.write(f"copied archived release from {source}\n")
         else:
             raise DeployError(f"unknown deploy kind: {kind!r}")
         if kind != "release":
@@ -365,14 +375,6 @@ class DeployService:
         try:
             self._client.store_deploy_log(bot, release_id)
         except Exception:  # noqa: BLE001, S110 - the log stays readable in releases/
-            pass
-
-    def _remove_deploy_log(self, bot: str, release_id: str) -> None:
-        """Best-effort removal of a deploy log from logs/ (the
-        manager cannot unlink inside the bot-owned directory)."""
-        try:
-            self._client.remove_deploy_log(bot, release_id)
-        except Exception:  # noqa: BLE001, S110 - GC must not fail on a leftover log
             pass
 
     def _remove_build(self, bot: str, release_id: str) -> None:
@@ -572,7 +574,30 @@ class DeployService:
             self._remove_build(bot, release_id)
             self._move_deploy_log(bot, release_id)
             raise DeployError(f"deploy failed: {exc}") from None
-        self._move_deploy_log(bot, release_id)
+        # A fresh state's public identity is a hash of its content,
+        # derived now that the tree is complete; the provisional id
+        # stays as the build tree's name. A rollback keeps the
+        # archived state's own id. The deploy log is renamed to the
+        # public id before it is filed into logs/.
+        record_id = release_id
+        if consume_id is None:
+            fingerprint = self._client.tree_fingerprint(
+                bot, f".build-{release_id}"
+            )
+            if fingerprint is None:
+                self._remove_build(bot, release_id)
+                self._move_deploy_log(bot, release_id)
+                raise DeployError("deploy failed: the built tree vanished")
+            record_id = relstore.derive_release_id(
+                fingerprint, time.time(), release_id
+            )
+            provisional_log = bot_dir / "releases" / f"{release_id}.deploy.log"
+            if provisional_log.exists():
+                os.replace(
+                    provisional_log,
+                    bot_dir / "releases" / f"{record_id}.deploy.log",
+                )
+        self._move_deploy_log(bot, record_id)
         try:
             # Publishing normalizes the tree's ownership to the
             # manager with the bot's group; a non-owner chown is
@@ -585,10 +610,11 @@ class DeployService:
             raise DeployError(f"deploy failed: publish: {exc}") from None
         entry = str(result["entry"])
         if consume_id is None:
-            self._store.record_release(bot, release_id, source_ref)
-        state = self._activate(bot, release_id, entry, restart, consume_id=consume_id)
-        self._gc(bot)
-        return DeployResult(release_id=release_id, entry=entry, state=state)
+            self._store.record_release(bot, record_id, source_ref)
+        state = self._activate(
+            bot, release_id, record_id, entry, restart, consume_id=consume_id
+        )
+        return DeployResult(release_id=record_id, entry=entry, state=state)
 
     def _launch_config(self, bot: str, entry: str | None) -> LaunchConfig:
         """The config the current state runs with: the bot's pinned
@@ -706,11 +732,11 @@ class DeployService:
         self._client.archive_current(
             bot, record.release_id, frozen, json.dumps(meta)
         )
-        # Refresh the record's timestamp: GC keeps the newest
-        # archives, and "newest" for a state that was just archived
+        # Refresh the record's timestamp: the releases list orders
+        # by it, and for a state that was just archived "newest"
         # means now, not the day it was first deployed — otherwise
-        # the state a rollback just replaced could be collected
-        # before the operator has a chance to roll forward again.
+        # the state a rollback just replaced would sort as the
+        # oldest archive instead of the newest.
         self._store.record_release(bot, record.release_id, record.source_ref)
 
     def _rewrite_venv_prefix(self, bot: str, build_id: str) -> None:
@@ -747,12 +773,19 @@ class DeployService:
     def _activate(
         self,
         bot: str,
-        release_id: str,
+        build_id: str,
+        record_id: str,
         entry: str,
         restart: bool,
         *,
         consume_id: str | None = None,
     ) -> str:
+        """Swap a published build into current/ and make its record
+        the active release. ``build_id`` names the build tree (the
+        provisional id of a fresh deploy, the archive's own id for a
+        rollback); ``record_id`` is the release the state is recorded
+        as — the same for a rollback, a content hash for a fresh
+        deploy."""
         bot_dir = self._bot_dir(bot)
         was_running = self._supervisor.state(bot).value not in (
             "stopped",
@@ -760,7 +793,7 @@ class DeployService:
             "secret-pending",
         )
         previous = self._store.active_release(bot)
-        if previous is not None and previous.release_id == release_id:
+        if previous is not None and previous.release_id == record_id:
             previous = None
         if was_running:
             self._supervisor.stop(bot)
@@ -769,27 +802,29 @@ class DeployService:
                 self._archive_current(bot, previous)
             # The bot folder is bot-owned and the manager may only
             # traverse it, so the tree swap goes through the helper.
-            self._client.swap_current(bot, release_id)
+            self._client.swap_current(bot, build_id)
         except Exception as exc:
             # Nothing has been swapped in (a failed swap restores the
             # outgoing tree itself), so the previous state is still
             # live: drop the unused build and restart what was running.
             shutil.rmtree(
-                bot_dir / "releases" / f".build-{release_id}", ignore_errors=True
+                bot_dir / "releases" / f".build-{build_id}", ignore_errors=True
             )
             if consume_id is None:
-                self._store.delete_release(bot, release_id)
+                self._store.delete_release(bot, record_id)
             if was_running and restart:
                 try:
                     self._supervisor.start(bot)
                 except Exception:  # noqa: BLE001, S110 - report the original failure
                     pass
             raise DeployError(f"activation failed: {exc}") from exc
-        self._rewrite_venv_prefix(bot, release_id)
+        self._rewrite_venv_prefix(bot, build_id)
         if consume_id is not None:
-            # The consumed archive's files now live in current/.
+            # The consumed archive's manifest now lives in current/;
+            # its blobs stay in the store, and the state is archived
+            # again under the same id if it is ever replaced.
             shutil.rmtree(bot_dir / "releases" / consume_id, ignore_errors=True)
-        self._store.set_active_release(bot, release_id)
+        self._store.set_active_release(bot, record_id)
         self._supervisor.set_config(bot, self._launch_config(bot, entry))
         if was_running and restart:
             try:
@@ -835,44 +870,6 @@ class DeployService:
             consume_id=release_id,
         )
 
-    def delete_archive(self, bot: str, release_id: str) -> None:
-        """Delete one archived state, files and record. The current
-        state cannot be deleted this way."""
-        record = self._store.get_release(bot, release_id)
-        if record is None:
-            raise DeployError(f"unknown release: {release_id}")
-        if record.active:
-            raise DeployError("the current release cannot be deleted")
-        lock = self._lock_for(bot)
-        if not lock.acquire(blocking=False):
-            raise DeployError(f"a deploy is already in progress for {bot}")
-        try:
-            bot_dir = self._bot_dir(bot)
-            shutil.rmtree(bot_dir / "releases" / release_id, ignore_errors=True)
-            (bot_dir / "releases" / f"{release_id}.deploy.log").unlink(
-                missing_ok=True
-            )
-            self._remove_deploy_log(bot, release_id)
-            self._store.delete_release(bot, release_id)
-        finally:
-            lock.release()
-
-    def _gc(self, bot: str) -> None:
-        """Keep the current state and the newest few archives."""
-        bot_dir = self._bot_dir(bot)
-        records = self._store.list_releases(bot)
-        archives = sorted(
-            (r for r in records if not r.active),
-            key=lambda r: -r.created_at,
-        )
-        for record in archives[MAX_ARCHIVES:]:
-            shutil.rmtree(bot_dir / "releases" / record.release_id, ignore_errors=True)
-            (bot_dir / "releases" / f"{record.release_id}.deploy.log").unlink(
-                missing_ok=True
-            )
-            self._remove_deploy_log(bot, record.release_id)
-            self._store.delete_release(bot, record.release_id)
-
     def releases(self, bot: str) -> list[ReleaseRecord]:
         return self._store.list_releases(bot)
 
@@ -905,15 +902,20 @@ class DeployService:
         if not lock.acquire(blocking=False):
             raise DeployError(f"a deploy is already in progress for {bot}")
         try:
+            fingerprint = self._client.tree_fingerprint(bot, "current")
+            if fingerprint is None:
+                raise DeployError("there is no current tree to save")
+            now = time.time()
             record = ReleaseRecord(
                 bot_id=bot,
-                release_id=new_release_id(),
+                release_id=relstore.derive_release_id(
+                    fingerprint, now, new_release_id()
+                ),
                 source_ref="manual",
-                created_at=time.time(),
+                created_at=now,
                 active=False,
             )
             self._archive_current(bot, record)
-            self._gc(bot)
             saved = self._store.get_release(bot, record.release_id)
             if saved is None:
                 raise DeployError("the snapshot could not be recorded")

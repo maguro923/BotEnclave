@@ -104,6 +104,7 @@ class ReleaseRecord:
     source_ref: str
     created_at: float
     active: bool
+    comment: str = ""
 
 
 def config_to_json(config: LaunchConfig) -> str:
@@ -146,6 +147,13 @@ class StateStore:
         for name, ddl in _BOT_COLUMN_MIGRATIONS.items():
             if name not in columns:
                 self._conn.execute(f"ALTER TABLE bots ADD COLUMN {name} {ddl}")
+        release_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(releases)")
+        }
+        if "comment" not in release_columns:
+            self._conn.execute(
+                "ALTER TABLE releases ADD COLUMN comment TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.commit()
         self._lock = threading.Lock()
 
@@ -409,10 +417,16 @@ class StateStore:
         self, bot_id: str, release_id: str, source_ref: str
     ) -> None:
         with self._lock:
+            # An upsert, not a replace: re-recording a release (the
+            # refresh when its state is archived) must keep the
+            # operator's comment and the active flag.
             self._conn.execute(
-                "INSERT OR REPLACE INTO releases"
+                "INSERT INTO releases"
                 " (bot_id, release_id, source_ref, created_at, active)"
-                " VALUES (?, ?, ?, ?, 0)",
+                " VALUES (?, ?, ?, ?, 0)"
+                " ON CONFLICT(bot_id, release_id) DO UPDATE SET"
+                " source_ref = excluded.source_ref,"
+                " created_at = excluded.created_at",
                 (bot_id, release_id, source_ref, time.time()),
             )
             self._conn.commit()
@@ -420,7 +434,8 @@ class StateStore:
     def list_releases(self, bot_id: str) -> list[ReleaseRecord]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT release_id, source_ref, created_at, active FROM releases"
+                "SELECT release_id, source_ref, created_at, active, comment"
+                " FROM releases"
                 " WHERE bot_id = ? ORDER BY active DESC, created_at DESC",
                 (bot_id,),
             ).fetchall()
@@ -431,9 +446,23 @@ class StateStore:
                 source_ref=row[1],
                 created_at=row[2],
                 active=bool(row[3]),
+                comment=row[4],
             )
             for row in rows
         ]
+
+    def set_release_comment(
+        self, bot_id: str, release_id: str, comment: str
+    ) -> None:
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE releases SET comment = ?"
+                " WHERE bot_id = ? AND release_id = ?",
+                (comment, bot_id, release_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(f"unknown release {release_id} for bot {bot_id}")
+            self._conn.commit()
 
     def set_active_release(self, bot_id: str, release_id: str) -> None:
         with self._lock:
