@@ -614,20 +614,50 @@ def test_run_logged_children_do_not_inherit_pythonpath(
     seen: dict[str, object] = {}
 
     class _Proc:
-        returncode = 0
+        pid = 424242
 
-    def fake_run(argv: list[str], **kwargs: object) -> _Proc:
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_popen(argv: list[str], **kwargs: object) -> _Proc:
         seen.update(kwargs)
         return _Proc()
 
-    monkeypatch.setattr(deploy_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(deploy_mod.subprocess, "Popen", fake_popen)
     monkeypatch.setenv("PYTHONPATH", "/manager/site-packages")
     deploy_mod._run_logged(["true"], io.StringIO(), timeout=10)
     env = seen.get("env")
     assert isinstance(env, dict)
     assert "PYTHONPATH" not in env
+    assert env.get("GIT_SSH_COMMAND") == "ssh -o BatchMode=yes -o ConnectTimeout=15"
 
 
+
+
+def test_run_logged_timeout_kills_the_process_group(tmp_path: Path) -> None:
+    """On timeout the whole group dies: a grandchild (like the ssh a
+    git clone spawns) must not outlive the deploy that started it."""
+    import sys
+    import time
+
+    import botmgr.deploy as deploy_mod
+
+    marker = tmp_path / "grandchild-wrote"
+    grandchild = (
+        "import time; "
+        f"time.sleep(2); open({str(marker)!r}, 'w').write('x')"
+    )
+    parent = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+        "time.sleep(30)"
+    )
+    with (tmp_path / "deploy.log").open("w") as log, pytest.raises(
+        deploy_mod.DeployError
+    ):
+        deploy_mod._run_logged([sys.executable, "-c", parent], log, timeout=1)
+    time.sleep(3)
+    assert not marker.exists()
 
 
 def test_build_release_uses_the_pinned_interpreter(

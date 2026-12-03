@@ -124,6 +124,11 @@ def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
+    # ssh must fail fast, never prompt: an unresponsive endpoint would
+    # otherwise hold the deploy slot until the command timeout.
+    env.setdefault(
+        "GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15"
+    )
     return env
 
 
@@ -136,20 +141,27 @@ def _run_logged(
 ) -> None:
     log.write(f"$ {' '.join(display or argv)}\n")
     log.flush()
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env=_child_env(),
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
-            env=_child_env(),
-        )
+        returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        # Kill the whole process group: a surviving grandchild (an ssh
+        # spawned by git, say) would outlive the deploy that owns it.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        proc.wait()
         raise DeployError(f"command timed out after {timeout}s: {argv[0]}") from None
-    if proc.returncode != 0:
-        raise DeployError(f"command failed ({proc.returncode}): {argv[0]}")
+    if returncode != 0:
+        raise DeployError(f"command failed ({returncode}): {argv[0]}")
 
 
 def fetch_git(url: str, branch: str | None, dest: Path, log: TextIO) -> None:
