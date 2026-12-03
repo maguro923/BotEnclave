@@ -27,8 +27,8 @@
 <h1>{{ bot }} <span class="badge {{ state }}" id="state-badge">{{ state }}</span> <span class="badge backoff" id="dotenv-badge" title="{{ t('bot.dotenv_warning') }}" hidden>dotenv</span></h1>
 <p class="meta-line"><span id="meta-uptime">{% if uptime_text %}{{ t('bot.uptime') }} {{ uptime_text }} &middot; {% endif %}</span><span id="meta-release">{% if release_id %}{{ t('bot.release') }} {{ release_id }} &middot; {% endif %}</span>{{ t('bot.disk') }} <span id="meta-disk">{{ disk_text }}</span></p>
 <p>
-  <button id="start-btn">{{ t('bot.start') }}</button>
-  <button class="secondary" id="stop-btn">{{ t('bot.stop') }}</button>
+  <button id="start-btn"{% if state in ['starting', 'running', 'stopping'] %} disabled{% endif %}>{{ t('bot.start') }}</button>
+  <button class="secondary" id="stop-btn"{% if state in ['stopped', 'crashed', 'stopping'] %} disabled{% endif %}>{{ t('bot.stop') }}</button>
   <button class="danger" id="delete-btn">{{ t('bot.delete') }}</button>
   <span id="action-result" class="warn"></span>
 </p>
@@ -391,12 +391,18 @@ loadReleases();
 
 // -- launch command ------------------------------------------------------------
 let hasCommand = true;
+let currentState = {{ state|tojson }};
+const START_BLOCKED = ['starting', 'running', 'stopping'];
+const STOP_BLOCKED = ['stopped', 'crashed', 'stopping'];
 function gateActions() {
   // Without a launch command there is nothing to start: disable the
   // start button, and disable the autostart toggle unless it is
-  // already on (so it can still be turned off).
-  $('start-btn').disabled = !hasCommand;
+  // already on (so it can still be turned off). Start/stop are also
+  // disabled in states where they cannot do anything (already
+  // running, already stopped, or a transition is in flight).
+  $('start-btn').disabled = !hasCommand || START_BLOCKED.includes(currentState);
   $('start-btn').title = hasCommand ? '' : window.t('dash.nocmd_title');
+  $('stop-btn').disabled = STOP_BLOCKED.includes(currentState);
   const asT = $('autostart-toggle');
   if (asT) {
     asT.disabled = !hasCommand && !asT.checked;
@@ -501,12 +507,15 @@ async function pollStatus() {
   const badge = $('state-badge');
   badge.textContent = data.state;
   badge.className = 'badge ' + data.state;
+  currentState = data.state;
+  gateActions();
   $('meta-uptime').textContent = data.uptime_text
     ? window.t('bot.uptime') + ' ' + data.uptime_text + ' · ' : '';
   $('meta-release').textContent = data.release_id
     ? window.t('bot.release') + ' ' + data.release_id + ' · ' : '';
   $('meta-disk').textContent = data.disk_text;
 }
+pollStatus();
 setInterval(pollStatus, 1000);
 function refreshUsageSoon() { pollStatus(); }
 

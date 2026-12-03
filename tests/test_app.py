@@ -510,6 +510,22 @@ def test_bot_list_reports_disk_and_uptime_fields(
     assert 'data-uptime-for="alpha"' in page.text
 
 
+def test_dashboard_buttons_reflect_what_cannot_be_done(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    resp = admin.post("/api/bots", json={"name": "bare"})
+    assert resp.status_code == 200
+    page = admin.get("/bots")
+    assert page.status_code == 200
+    # Stop is disabled for a stopped bot, and start is disabled for
+    # a bot without a launch command (but not for a startable one).
+    assert 'data-action="stop" data-bot="alpha" disabled' in page.text
+    assert 'data-bot="bare" data-has-command="" disabled' in page.text
+    assert 'data-action="start" data-bot="alpha" disabled' not in page.text
+
 
 # -- IDOR suite -----------------------------------------------------------------
 

@@ -59,6 +59,8 @@ window.toggleTheme = function () {
   button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: .35rem .8rem; cursor: pointer; font: inherit; }
   button.danger { background: #b62324; }
   button.secondary { background: var(--btn-secondary); color: var(--btn-secondary-fg); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-allowed; }
   input, select, textarea { background: var(--input-bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: .4rem; font: inherit; }
   table { border-collapse: collapse; width: 100%; }
   th, td { border-bottom: 1px solid var(--border); padding: .45rem .6rem; text-align: left; }

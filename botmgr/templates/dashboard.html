@@ -35,8 +35,8 @@
       <td data-disk-for="{{ bot.id }}">{{ bot.disk_text or '—' }}</td>
       <td data-uptime-for="{{ bot.id }}">{{ bot.uptime_text or '—' }}</td>
       <td>
-        <button data-action="start" data-bot="{{ bot.id }}"{% if not bot.has_command %} disabled title="{{ t('dash.nocmd_title') }}"{% endif %}>{{ t('dash.start') }}</button>
-        <button class="secondary" data-action="stop" data-bot="{{ bot.id }}">{{ t('dash.stop') }}</button>
+        <button data-action="start" data-bot="{{ bot.id }}" data-has-command="{{ '1' if bot.has_command else '' }}"{% if not bot.has_command or bot.state in ['starting', 'running', 'stopping'] %} disabled{% endif %}{% if not bot.has_command %} title="{{ t('dash.nocmd_title') }}"{% endif %}>{{ t('dash.start') }}</button>
+        <button class="secondary" data-action="stop" data-bot="{{ bot.id }}"{% if bot.state in ['stopped', 'crashed', 'stopping'] %} disabled{% endif %}>{{ t('dash.stop') }}</button>
         <button class="danger" data-action="delete" data-bot="{{ bot.id }}">{{ t('dash.delete') }}</button>
       </td>
     </tr>
@@ -113,6 +113,8 @@ document.querySelectorAll('button[data-action]').forEach((btn) => {
     await apiFetch('/api/bots/' + bot + '/' + btn.dataset.action, { method: 'POST' });
   });
 });
+const START_BLOCKED = ['starting', 'running', 'stopping'];
+const STOP_BLOCKED = ['stopped', 'crashed', 'stopping'];
 const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/overview');
 ws.onmessage = (event) => {
   for (const bot of JSON.parse(event.data)) {
@@ -122,6 +124,10 @@ ws.onmessage = (event) => {
     if (disk) disk.textContent = bot.disk_text || '—';
     const uptime = document.querySelector('[data-uptime-for="' + bot.id + '"]');
     if (uptime) uptime.textContent = bot.uptime_text || '—';
+    const start = document.querySelector('button[data-action="start"][data-bot="' + bot.id + '"]');
+    if (start) start.disabled = !start.dataset.hasCommand || START_BLOCKED.includes(bot.state);
+    const stop = document.querySelector('button[data-action="stop"][data-bot="' + bot.id + '"]');
+    if (stop) stop.disabled = STOP_BLOCKED.includes(bot.state);
   }
 };
 </script>
