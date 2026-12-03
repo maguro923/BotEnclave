@@ -166,6 +166,21 @@ def _format_bytes(size: int) -> str:
     return f"{value:.1f} TB"
 
 
+def _uptime_fields(
+    state_value: str, identity: procident.ProcessIdentity | None
+) -> tuple[float | None, str | None]:
+    """(seconds, text) a bot has been continuously running, or
+    (None, None) when it is not running (or its process identity is
+    unknown). Shared by the status endpoint, the bot list and the
+    overview feed so all three report uptime the same way."""
+    if state_value != "running" or identity is None:
+        return None, None
+    ago = procident.started_seconds_ago(identity)
+    if ago is None:
+        return None, None
+    return ago, _format_duration(ago)
+
+
 def assert_bot_routes_guarded(
     app: FastAPI, guard: object, exempt_paths: frozenset[str] = frozenset()
 ) -> None:
@@ -499,24 +514,28 @@ def create_app(config: AppConfig) -> FastAPI:
                 return RedirectResponse("/setup", status_code=303)
             return RedirectResponse("/login", status_code=303)
         bots = visible_bots(user, store.load_all())
+        rows: list[dict[str, object]] = []
+        for b in bots:
+            state_value = supervisor.state(b.bot_id).value
+            _seconds, uptime_text = _uptime_fields(state_value, b.identity)
+            disk = usage.get(b.bot_id)
+            rows.append(
+                {
+                    "id": b.bot_id,
+                    "state": state_value,
+                    "secret_backend": b.secret_backend,
+                    "dotenv_mode": b.dotenv_mode,
+                    "has_command": bool(
+                        deploy_service.command_info(b.bot_id)["effective"]
+                    ),
+                    "disk_text": _format_bytes(disk) if disk is not None else None,
+                    "uptime_text": uptime_text,
+                }
+            )
         return templates.TemplateResponse(
             request,
             "dashboard.html",
-            page_context({
-                "user": user,
-                "bots": [
-                    {
-                        "id": b.bot_id,
-                        "state": supervisor.state(b.bot_id).value,
-                        "secret_backend": b.secret_backend,
-                        "dotenv_mode": b.dotenv_mode,
-                        "has_command": bool(
-                            deploy_service.command_info(b.bot_id)["effective"]
-                        ),
-                    }
-                    for b in bots
-                ],
-            }),
+            page_context({"user": user, "bots": rows}),
         )
 
     @app.get("/bots/{bot_id}", response_class=HTMLResponse)
@@ -643,16 +662,24 @@ def create_app(config: AppConfig) -> FastAPI:
     @app.get("/api/bots")
     async def list_bots(user: User = Depends(current_user)) -> list[dict[str, object]]:  # type: ignore[arg-type]
         bots = visible_bots(user, store.load_all())
-        return [
-            {
-                "id": b.bot_id,
-                "state": supervisor.state(b.bot_id).value,
-                "secret_backend": b.secret_backend,
-                "dotenv_mode": b.dotenv_mode,
-                "disk_bytes": usage.get(b.bot_id),
-            }
-            for b in bots
-        ]
+        rows: list[dict[str, object]] = []
+        for b in bots:
+            state_value = supervisor.state(b.bot_id).value
+            uptime_seconds, uptime_text = _uptime_fields(state_value, b.identity)
+            disk = usage.get(b.bot_id)
+            rows.append(
+                {
+                    "id": b.bot_id,
+                    "state": state_value,
+                    "secret_backend": b.secret_backend,
+                    "dotenv_mode": b.dotenv_mode,
+                    "disk_bytes": disk,
+                    "disk_text": _format_bytes(disk) if disk is not None else None,
+                    "uptime_seconds": uptime_seconds,
+                    "uptime_text": uptime_text,
+                }
+            )
+        return rows
 
     @app.post("/api/bots")
     async def create_bot(
@@ -1939,10 +1966,21 @@ def create_app(config: AppConfig) -> FastAPI:
                     await websocket.close(code=4401)
                     return
                 bots = visible_bots(user, store.load_all())
-                payload = [
-                    {"id": b.bot_id, "state": supervisor.state(b.bot_id).value}
-                    for b in bots
-                ]
+                payload = []
+                for b in bots:
+                    state_value = supervisor.state(b.bot_id).value
+                    _seconds, uptime_text = _uptime_fields(state_value, b.identity)
+                    disk = usage.get(b.bot_id)
+                    payload.append(
+                        {
+                            "id": b.bot_id,
+                            "state": state_value,
+                            "disk_text": (
+                                _format_bytes(disk) if disk is not None else None
+                            ),
+                            "uptime_text": uptime_text,
+                        }
+                    )
                 await websocket.send_text(json.dumps(payload))
                 await asyncio.sleep(2)
         except WebSocketDisconnect:

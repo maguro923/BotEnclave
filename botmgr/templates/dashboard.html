@@ -26,12 +26,14 @@
 </div>
 <div class="card">
 <table>
-  <thead><tr><th>{{ t('dash.name') }}</th><th>{{ t('dash.state') }}</th><th></th></tr></thead>
+  <thead><tr><th>{{ t('dash.name') }}</th><th>{{ t('dash.state') }}</th><th>{{ t('dash.disk') }}</th><th>{{ t('dash.uptime') }}</th><th></th></tr></thead>
   <tbody id="bot-rows">
   {% for bot in bots %}
     <tr>
       <td><a href="/bots/{{ bot.id }}">{{ bot.id }}</a></td>
       <td><span class="badge {{ bot.state }}" data-state-for="{{ bot.id }}">{{ bot.state }}</span>{% if bot.dotenv_mode %} <span class="badge backoff" title="dotenv compatibility mode: secrets are also written as plaintext data/.env">dotenv</span>{% endif %}</td>
+      <td data-disk-for="{{ bot.id }}">{{ bot.disk_text or '—' }}</td>
+      <td data-uptime-for="{{ bot.id }}">{{ bot.uptime_text or '—' }}</td>
       <td>
         <button data-action="start" data-bot="{{ bot.id }}"{% if not bot.has_command %} disabled title="{{ t('dash.nocmd_title') }}"{% endif %}>{{ t('dash.start') }}</button>
         <button class="secondary" data-action="stop" data-bot="{{ bot.id }}">{{ t('dash.stop') }}</button>
@@ -116,6 +118,10 @@ ws.onmessage = (event) => {
   for (const bot of JSON.parse(event.data)) {
     const badge = document.querySelector('[data-state-for="' + bot.id + '"]');
     if (badge) { badge.textContent = bot.state; badge.className = 'badge ' + bot.state; }
+    const disk = document.querySelector('[data-disk-for="' + bot.id + '"]');
+    if (disk) disk.textContent = bot.disk_text || '—';
+    const uptime = document.querySelector('[data-uptime-for="' + bot.id + '"]');
+    if (uptime) uptime.textContent = bot.uptime_text || '—';
   }
 };
 </script>

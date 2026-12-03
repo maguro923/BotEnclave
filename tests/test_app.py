@@ -488,6 +488,29 @@ def test_bot_without_command_lifecycle(env: tuple[TestClient, FakeHelper, Path])
     assert resp.json()["state"] == "running"
 
 
+def test_bot_list_reports_disk_and_uptime_fields(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    resp = admin.post("/api/bots", json={"name": "bare"})
+    assert resp.status_code == 200
+    rows = {b["id"]: b for b in admin.get("/api/bots").json()}
+    # A stopped bot has no uptime; disk fields are always present
+    # (values are null until the first measurement).
+    assert rows["alpha"]["uptime_seconds"] is None
+    assert rows["alpha"]["uptime_text"] is None
+    assert "disk_bytes" in rows["alpha"]
+    assert "disk_text" in rows["alpha"]
+    # The dashboard renders both columns for every bot.
+    page = admin.get("/bots")
+    assert page.status_code == 200
+    assert 'data-disk-for="alpha"' in page.text
+    assert 'data-uptime-for="alpha"' in page.text
+
+
+
 # -- IDOR suite -----------------------------------------------------------------
 
 
