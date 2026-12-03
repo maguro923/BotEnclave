@@ -585,6 +585,42 @@ def test_bot_run_env_is_minimal(monkeypatch: pytest.MonkeyPatch) -> None:
     assert env["HOME"] == entry.pw_dir
 
 
+def test_run_as_user_capture_keeps_stderr_out_of_stdout() -> None:
+    """Callers parse the captured stdout (pip list JSON, pip freeze
+    lines), so stderr — pip's cache warning is the live example —
+    must not pollute it on success; on failure it is appended so
+    the error stays visible."""
+    import os
+    import pwd
+    import sys
+
+    from botmgr import helperd
+
+    entry = pwd.getpwuid(os.getuid())
+    rc, out = helperd._run_as_user_capture(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('clean'); print('noisy', file=sys.stderr)",
+        ],
+        entry,
+        timeout=30,
+    )
+    assert rc == 0
+    assert out == "clean\n"
+    rc, out = helperd._run_as_user_capture(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('boom', file=sys.stderr); sys.exit(3)",
+        ],
+        entry,
+        timeout=30,
+    )
+    assert rc == 3
+    assert "boom" in out
+
+
 def test_system_executor_deploy_log_ops(tmp_path: Path) -> None:
     from botmgr.helperd import SystemExecutor
 

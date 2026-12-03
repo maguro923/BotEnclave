@@ -519,14 +519,18 @@ def _run_as_user_logged(
 def _run_as_user_capture(
     argv: list[str], entry: pwd.struct_passwd, timeout: int
 ) -> tuple[int, str]:
-    """Run argv as the bot user and capture its combined output. A
-    timeout is reported as exit code -1 with the note as the output,
-    so callers keep their (ok, output) shape."""
+    """Run argv as the bot user and capture its output. Stdout is
+    returned on its own: callers parse it (pip list JSON, pip freeze
+    lines), and pip's stderr warnings (e.g. its cache directory is
+    unwritable because the bot user's home does not exist) must not
+    pollute it. On failure the stderr text is appended so the error
+    stays visible. A timeout is reported as exit code -1 with the
+    note as the output, so callers keep their (ok, output) shape."""
     uid, gid = _user_ids(entry)
     proc: subprocess.Popen[str] = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         env=_bot_run_env(entry),
         start_new_session=True,
@@ -535,12 +539,15 @@ def _run_as_user_capture(
         group=gid,
     )
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         proc.communicate()
         return -1, f"command timed out after {timeout}s: {argv[0]}"
-    return int(proc.returncode or 0), out or ""
+    rc = int(proc.returncode or 0)
+    if rc != 0 and err:
+        out = f"{out}{err}" if out else err
+    return rc, out or ""
 
 
 def _user_exists(user: str) -> bool:
