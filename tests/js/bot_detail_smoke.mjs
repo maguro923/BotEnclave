@@ -49,6 +49,24 @@ const dom = new JSDOM(html, {
     window.fetch = (url, options) => {
       window.__fetchCalls.push({ url: String(url), options });
       let body = {};
+      if (String(url).includes("/files?")) {
+        const q = new URLSearchParams(String(url).split("?")[1] || "");
+        const zone = q.get("zone");
+        const p = q.get("path") || "";
+        const entry = (name, kind) => ({ name, kind, size: 3, mtime: 1 });
+        if (zone !== "current") body = { entries: [] };
+        else if (p === "") {
+          body = {
+            entries: [
+              entry(".venv", "dir"),
+              entry("install.sh", "file"),
+              entry("sub", "dir"),
+            ],
+          };
+        } else if (p === "sub") body = { entries: [entry("tool.py", "file")] };
+        else if (p === ".venv") body = { entries: [entry("evil.py", "file")] };
+        else body = { entries: [] };
+      }
       if (String(url).includes("/releases/save-state")) {
         body = { show: true, reason: "differs" };
       } else if (String(url).includes("/releases")) body = [];
@@ -123,7 +141,37 @@ try {
 } catch (e) {
   errors.push("modal check threw: " + e.message);
 }
+// The run-file picker must collect runnable files from current/
+// (the data/ zone is gone), skipping the .venv subtree.
+let runFile = false;
+try {
+  doc.getElementById("run-file-open").click();
+  await new Promise((r) => setTimeout(r, 400));
+  const options = [...doc.getElementById("run-file-select").options].map(
+    (o) => o.value,
+  );
+  const box = doc.getElementById("run-file-box");
+  const usedDataZone = dom.window.__fetchCalls.some((c) =>
+    c.url.includes("zone=data"),
+  );
+  const fetchedVenv = dom.window.__fetchCalls.some((c) =>
+    c.url.includes("path=.venv"),
+  );
+  runFile =
+    !box.hidden &&
+    !usedDataZone &&
+    !fetchedVenv &&
+    JSON.stringify(options) === JSON.stringify(["install.sh", "sub/tool.py"]);
+  if (!runFile) {
+    errors.push(
+      "run-file picker failed: options=" + JSON.stringify(options) +
+        " dataZone=" + usedDataZone + " venvFetched=" + fetchedVenv,
+    );
+  }
+} catch (e) {
+  errors.push("run-file check threw: " + e.message);
+}
 const ok = errors.length === 0 && Object.values(tabs).every(Boolean);
-console.log(JSON.stringify({ ok, errors, tabs, modal }));
+console.log(JSON.stringify({ ok, errors, tabs, modal, runFile }));
 dom.window.close();
 process.exit(ok ? 0 : 1);
