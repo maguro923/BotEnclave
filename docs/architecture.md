@@ -91,13 +91,19 @@ Everything for one bot lives under `bots/<bot>/`:
 | `bots/<bot>/` | bot user | 0710 | manager group may traverse |
 | `current/` | manager | 0770 (bot group rwx) | the bot's live tree: code, its `.venv`, runtime files; the bot's cwd |
 | `releases/` | manager | 0750 (bot group r) | archived previous states only; the bot never touches it at runtime |
+| `blobs/` | manager | 0750 (bot group r) | content-addressed store: release file contents, named by SHA-256 |
 | `logs/` | bot user | 0750 (manager group r) | `console.log`, copy-truncate rotation, 5 MiB × 5 |
 
 Deploys build the new state in a staging tree with its own `.venv`,
 verify the entry point's syntax in a separate process, archive the
-outgoing `current/` under `releases/` (files plus a `packages.txt`
-freeze of its environment), then swap the trees. The newest five
-archives are kept; a rollback rebuilds a chosen archive's files and
+outgoing `current/` under `releases/`, then swap the trees. An
+archive is a manifest of the tree's files (each with its SHA-256)
+plus a `packages.txt` freeze of its environment; the contents live
+once in `blobs/`, so an archive costs only the bytes of the files
+that changed. Archives are never deleted, and a release's name is
+a hash of its content with the creation time kept as data on the
+record, next to an operator comment. A rollback rebuilds a chosen
+archive's files (verifying each blob against the manifest) and its
 frozen environment through the same pipeline.
 
 Panel editing works directly on `current/`; the file manager's

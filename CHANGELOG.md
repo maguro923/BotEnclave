@@ -38,6 +38,20 @@
   request body was abandoned as soon as the cap was hit. The body
   is now drained (up to a bound) and the client receives the
   intended 413.
+- Changed: release storage is now content-addressed. An archive
+  is a manifest of the tree's files (each with its SHA-256) plus
+  the environment freeze; the contents live once in a per-bot
+  blob store, so a new release costs only the bytes of the files
+  that changed instead of a full copy of the tree. Rollbacks
+  verify every blob against the manifest while rebuilding.
+  Existing full-copy archives can be converted in place with
+  scripts/migrate_release_storage.py.
+- Removed: releases can no longer be deleted — the panel button,
+  the API route and the keep-newest-five collection are gone.
+  Every release is kept.
+- Added: releases carry an operator comment, editable from the
+  bot page. Release names are now content hashes (16 hex
+  characters) with the creation time shown separately.
 - Fixed: the console's "run a file" picker always reported that
   current/ was empty: it still listed the abolished data/ folder
   after the layout rework. It now lists current/ (skipping the
