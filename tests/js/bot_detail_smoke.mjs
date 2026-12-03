@@ -69,7 +69,17 @@ const dom = new JSDOM(html, {
       }
       if (String(url).includes("/releases/save-state")) {
         body = { show: true, reason: "differs" };
-      } else if (String(url).includes("/releases")) body = [];
+      } else if (String(url).includes("/releases")) {
+        body = [
+          {
+            release_id: "0123456789abcdef",
+            source_ref: "manual",
+            created_at: 1764000000,
+            active: false,
+            comment: "smoke comment",
+          },
+        ];
+      }
       if (String(url).includes("install-log")) {
         body = { running: false, ok: null, output: "" };
       }
@@ -140,6 +150,25 @@ try {
   if (!modal) errors.push("name modal flow failed");
 } catch (e) {
   errors.push("modal check threw: " + e.message);
+}
+// The releases table shows the hash id, the creation time and the
+// comment, and offers no delete action (releases cannot be deleted).
+try {
+  await new Promise((r) => setTimeout(r, 300));
+  const tbody = doc.getElementById("release-rows");
+  const text = tbody.textContent || "";
+  if (!text.includes("0123456789abcdef")) {
+    errors.push("releases table does not show the release id");
+  }
+  if (!text.includes("smoke comment")) {
+    errors.push("releases table does not show the comment");
+  }
+  const buttons = [...tbody.querySelectorAll("button")].map((b) => b.textContent);
+  if (buttons.some((label) => label.includes("release_delete"))) {
+    errors.push("releases table still offers a delete button");
+  }
+} catch (e) {
+  errors.push("releases check threw: " + e.message);
 }
 // The run-file picker must collect runnable files from current/
 // (the data/ zone is gone), skipping the .venv subtree.

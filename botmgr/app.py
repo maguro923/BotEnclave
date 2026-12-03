@@ -1114,6 +1114,7 @@ def create_app(config: AppConfig) -> FastAPI:
                 "source_ref": r.source_ref,
                 "created_at": r.created_at,
                 "active": r.active,
+                "comment": r.comment,
             }
             for r in deploy_service.releases(stored.bot_id)
         ]
@@ -1184,21 +1185,27 @@ def create_app(config: AppConfig) -> FastAPI:
             "state": result.state,
         }
 
-    @app.delete("/api/bots/{bot_id}/releases/{release_id}")
-    async def delete_release(
+    @app.put("/api/bots/{bot_id}/releases/{release_id}/comment")
+    async def release_comment(
         release_id: str,
+        payload: dict[str, object],
         user: User = Depends(current_user),  # type: ignore[arg-type]
         stored: StoredBot = Depends(bot_access),
     ) -> dict[str, str]:
         bot = stored.bot_id
-        try:
-            await run_in_threadpool(
-                deploy_service.delete_archive, bot, release_id
+        comment = payload.get("comment")
+        if not isinstance(comment, str) or len(comment.strip()) > 500:
+            raise HTTPException(
+                status_code=400,
+                detail="comment must be a string of at most 500 characters",
             )
-        except DeployError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        audit.record(user.email, "deploy.release_delete", bot, f"release={release_id}")
-        return {"status": "ok"}
+        if store.get_release(bot, release_id) is None:
+            raise HTTPException(status_code=404, detail="no such release")
+        store.set_release_comment(bot, release_id, comment.strip())
+        audit.record(
+            user.email, "deploy.release_comment", bot, f"release={release_id}"
+        )
+        return {"release_id": release_id, "comment": comment.strip()}
 
     # -- extra packages --------------------------------------------------------------
     def _require_venv(bot: str) -> None:

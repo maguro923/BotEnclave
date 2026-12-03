@@ -60,7 +60,7 @@
   </form>
   <p id="deploy-result" class="warn"></p>
   <table>
-    <thead><tr><th>{{ t('bot.release') }}</th><th>{{ t('bot.source') }}</th><th>{{ t('bot.active_col') }}</th><th></th></tr></thead>
+    <thead><tr><th>{{ t('bot.release') }}</th><th>{{ t('bot.source') }}</th><th>{{ t('bot.release_created') }}</th><th>{{ t('bot.comment') }}</th><th>{{ t('bot.active_col') }}</th><th></th></tr></thead>
     <tbody id="release-rows"></tbody>
   </table>
   <pre class="log" id="deploy-log" style="height: 160px;" hidden></pre>
@@ -291,8 +291,26 @@ async function loadReleases() {
     const td = (text) => { const c = document.createElement('td'); c.textContent = text; return c; };
     tr.appendChild(td(r.release_id));
     tr.appendChild(td(r.source_ref));
+    tr.appendChild(td(new Date(r.created_at * 1000).toLocaleString()));
+    tr.appendChild(td(r.comment || ''));
     tr.appendChild(td(r.active ? window.t('bot.yes') : ''));
     const cell = document.createElement('td');
+    const edit = document.createElement('button');
+    edit.className = 'secondary';
+    edit.textContent = window.t('bot.comment_edit');
+    edit.onclick = async () => {
+      const value = await askName(window.t('bot.comment'), r.comment, true);
+      if (value === null) return;
+      const resp = await apiFetch('/api/bots/' + botId + '/releases/' + r.release_id + '/comment', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ comment: value }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      showResult($('deploy-result'), resp.ok ? window.t('bot.comment_saved') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
+      loadReleases();
+    };
+    cell.appendChild(edit);
+    cell.appendChild(document.createTextNode(' '));
     const btn = document.createElement('button');
     btn.className = 'secondary';
     btn.textContent = window.t('bot.deploy_log');
@@ -320,18 +338,6 @@ async function loadReleases() {
       };
       cell.appendChild(document.createTextNode(' '));
       cell.appendChild(rb);
-      const del = document.createElement('button');
-      del.className = 'secondary';
-      del.textContent = window.t('bot.release_delete');
-      del.onclick = async () => {
-        if (!confirm(window.t('bot.release_delete_confirm').replace('{id}', r.release_id))) return;
-        const resp = await apiFetch('/api/bots/' + botId + '/releases/' + r.release_id, { method: 'DELETE' });
-        const data = await resp.json().catch(() => ({}));
-        showResult($('deploy-result'), resp.ok ? window.t('bot.release_deleted') : window.t('bot.failed').replace('{detail}', data.detail || resp.status));
-        loadReleases();
-      };
-      cell.appendChild(document.createTextNode(' '));
-      cell.appendChild(del);
     }
     tr.appendChild(cell);
     tbody.appendChild(tr);
@@ -606,9 +612,11 @@ loadWebhook();
 
 // -- name input modal --------------------------------------------------------------
 let nameModalResolve = null;
-function askName(title, initial) {
+let nameModalAllowEmpty = false;
+function askName(title, initial, allowEmpty) {
   return new Promise((resolve) => {
     nameModalResolve = resolve;
+    nameModalAllowEmpty = !!allowEmpty;
     $('name-modal-title').textContent = title;
     $('name-modal-input').value = initial || '';
     $('name-modal').hidden = false;
@@ -622,7 +630,7 @@ function closeNameModal(value) {
 }
 $('name-modal-ok').onclick = () => {
   const value = $('name-modal-input').value.trim();
-  closeNameModal(value || null);
+  closeNameModal(value || (nameModalAllowEmpty ? '' : null));
 };
 $('name-modal-cancel').onclick = () => closeNameModal(null);
 $('name-modal').addEventListener('click', (e) => {

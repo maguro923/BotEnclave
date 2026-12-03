@@ -85,7 +85,7 @@ class FakeHelper:
                 ]
             result = {"keys": keys}
         elif op == "ensure_layout":
-            for sub in ("releases", "sysroot", "current"):
+            for sub in ("releases", "sysroot", "current", "blobs"):
                 (self._bot_root(bot) / sub).mkdir(parents=True, exist_ok=True)
             result = {"ready": True}
         elif op == "publish_current":
@@ -101,14 +101,16 @@ class FakeHelper:
             shutil.rmtree(outgoing, ignore_errors=True)
             result = {"current": request["build_id"]}
         elif op == "archive_current":
+            from botmgr import relstore
+
             bot_root = self._bot_root(bot)
             target = bot_root / "releases" / str(request["release_id"])
             shutil.rmtree(target, ignore_errors=True)
-
-            def ignore(_dir: str, names: list[str]) -> set[str]:
-                return {n for n in names if n in (".venv", ".env", "__pycache__")}
-
-            shutil.copytree(bot_root / "current", target, ignore=ignore)
+            target.mkdir(parents=True)
+            entries, digest, _new = relstore.archive_tree(
+                bot_root / "current", bot_root / "blobs"
+            )
+            relstore.write_manifest(target, entries, digest)
             (target / "packages.txt").write_text(
                 str(request["packages"]), encoding="utf-8"
             )
@@ -204,18 +206,34 @@ class FakeHelper:
             shutil.rmtree(build, ignore_errors=True)
             result = {"removed": request["build_id"]}
         elif op == "tree_fingerprint":
+            from botmgr import relstore
             from botmgr.helperd import tree_fingerprint as _fp
 
             target = str(request["target"])
             if target == "current":
                 tree = self._bot_root(bot) / "current"
-                archive = False
+                result = {
+                    "fingerprint": _fp(tree, archive=False)
+                    if tree.is_dir()
+                    else None
+                }
+            elif target.startswith(".build-"):
+                tree = self._bot_root(bot) / "releases" / target
+                result = {
+                    "fingerprint": _fp(tree, archive=False)
+                    if tree.is_dir()
+                    else None
+                }
             else:
                 tree = self._bot_root(bot) / "releases" / target
-                archive = True
-            result = {
-                "fingerprint": _fp(tree, archive=archive) if tree.is_dir() else None
-            }
+                stored = (
+                    relstore.manifest_tree_hash(tree) if tree.is_dir() else None
+                )
+                result = {
+                    "fingerprint": stored
+                    if stored is not None
+                    else (_fp(tree, archive=True) if tree.is_dir() else None)
+                }
         elif op.startswith("file_"):
             try:
                 result = self._file_op(op, request)
@@ -1358,7 +1376,7 @@ def test_edit_session_routes_are_gone(
     assert live.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
-def test_rollback_and_release_delete_api(
+def test_rollback_api_and_releases_cannot_be_deleted(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:
     client, _fake, root = env
@@ -1391,12 +1409,47 @@ def test_rollback_and_release_delete_api(
     assert active is not None and active.release_id == first
     # The consumed archive is gone; the replaced state was archived.
     assert not archive.exists()
-    assert (bot_dir / "releases" / second / "bot.py").exists()
-    # Archives can be deleted one by one; the active state cannot.
+    assert (bot_dir / "releases" / second / "manifest.json").exists()
+    # Releases cannot be deleted: the route no longer exists and
+    # both records survive.
     resp = admin.delete(f"/api/bots/alpha/releases/{second}")
+    assert resp.status_code == 404
+    assert store.get_release("alpha", second) is not None
+    assert store.get_release("alpha", first) is not None
+
+
+def test_release_comment_api(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    create_bot(admin, "alpha")
+    store = StateStore(root / "botmgr.db")
+    rid = "0123456789abcdef"
+    store.record_release("alpha", rid, "manual")
+    # Comments are trimmed, stored, and served with the list.
+    resp = admin.put(
+        f"/api/bots/alpha/releases/{rid}/comment",
+        json={"comment": "  before the big refactor  "},
+    )
     assert resp.status_code == 200, resp.text
-    assert store.get_release("alpha", second) is None
-    resp = admin.delete(f"/api/bots/alpha/releases/{first}")
+    assert resp.json()["comment"] == "before the big refactor"
+    rows = admin.get("/api/bots/alpha/releases").json()
+    assert rows[0]["release_id"] == rid
+    assert rows[0]["comment"] == "before the big refactor"
+    # A comment survives the record refresh an archive performs.
+    store.record_release("alpha", rid, "manual")
+    assert store.get_release("alpha", rid).comment == "before the big refactor"  # type: ignore[union-attr]
+    # Unknown releases 404 and overlong comments are refused.
+    resp = admin.put(
+        "/api/bots/alpha/releases/ffffffffffffffff/comment",
+        json={"comment": "x"},
+    )
+    assert resp.status_code == 404
+    resp = admin.put(
+        f"/api/bots/alpha/releases/{rid}/comment",
+        json={"comment": "x" * 501},
+    )
     assert resp.status_code == 400
 
 
@@ -1421,9 +1474,13 @@ def test_release_save_api(
     release_id = resp.json()["release_id"]
     bot_dir = root / "bots" / "alpha"
     archive = bot_dir / "releases" / release_id
-    assert (archive / "bot.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert (archive / "manifest.json").exists()
     assert (archive / "packages.txt").exists()
     assert (archive / "release.json").exists()
+    import hashlib
+
+    digest = hashlib.sha256(b"VALUE = 1\n").hexdigest()
+    assert (bot_dir / "blobs" / digest).read_text(encoding="utf-8") == "VALUE = 1\n"
     rows = admin.get("/api/bots/alpha/releases").json()
     saved = [r for r in rows if r["release_id"] == release_id]
     assert saved and saved[0]["source_ref"] == "manual" and not saved[0]["active"]
