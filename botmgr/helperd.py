@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, TextIO
 
 from botmgr import fileops, procident, syspackages
 from botmgr.launcher import config_from_json, format_env_text, parse_env_text
@@ -95,6 +95,24 @@ def identity_to_json(identity: ProcessIdentity) -> dict[str, object]:
     }
 
 
+def _validate_spec_list(value: object) -> list[str]:
+    if not isinstance(value, list) or len(value) > 100:
+        raise RequestError(
+            "bad_request", "specs must be a list of at most 100 package specs"
+        )
+    from botmgr.packages import PackageError, validate_spec
+
+    specs: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise RequestError("bad_request", "specs must be strings")
+        try:
+            specs.append(validate_spec(item))
+        except PackageError as exc:
+            raise RequestError("bad_request", str(exc)) from exc
+    return specs
+
+
 def _reject_unknown_keys(request: dict[str, object], allowed: set[str]) -> None:
     unknown = set(request) - allowed
     if unknown:
@@ -130,6 +148,13 @@ class Executor(Protocol):
     def disk_usage(self, bot: str) -> int: ...
     def store_deploy_log(self, bot: str, release_id: str) -> None: ...
     def remove_deploy_log(self, bot: str, release_id: str) -> None: ...
+    def build_pip(
+        self, bot: str, build_id: str, source: str, packages: str, specs: list[str]
+    ) -> None: ...
+    def venv_pip(
+        self, bot: str, action: str, specs: list[str]
+    ) -> dict[str, object]: ...
+    def remove_build(self, bot: str, build_id: str) -> None: ...
     def tree_fingerprint(self, bot: str, target: str) -> str | None: ...
     def file_list(self, bot: str, zone: str, rel: str) -> list[dict[str, object]]: ...
     def file_read(self, bot: str, zone: str, rel: str) -> dict[str, object]: ...
@@ -316,6 +341,39 @@ class Helper:
             if target != "current":
                 target = validate_release_id(target)
             return {"fingerprint": self.executor.tree_fingerprint(bot, str(target))}
+        if op == "build_pip":
+            _reject_unknown_keys(
+                request, {"op", "bot", "build_id", "source", "packages", "specs"}
+            )
+            bot = validate_bot_name(request.get("bot"))
+            build_id = validate_release_id(request.get("build_id"))
+            source = request.get("source")
+            if source not in ("requirements", "packages", "none"):
+                raise RequestError("bad_request", "invalid build source")
+            packages_text = request.get("packages", "")
+            if not isinstance(packages_text, str) or len(packages_text) > 262144:
+                raise RequestError("bad_request", "invalid packages text")
+            specs = _validate_spec_list(request.get("specs", []))
+            self.executor.build_pip(bot, build_id, source, packages_text, specs)
+            return {"built": build_id}
+        if op == "venv_pip":
+            _reject_unknown_keys(request, {"op", "bot", "action", "specs"})
+            bot = validate_bot_name(request.get("bot"))
+            action = request.get("action")
+            if action not in ("install", "uninstall", "list", "freeze"):
+                raise RequestError("bad_request", "invalid pip action")
+            specs = _validate_spec_list(request.get("specs", []))
+            if action in ("list", "freeze") and specs:
+                raise RequestError(
+                    "bad_request", "specs are only for install and uninstall"
+                )
+            return self.executor.venv_pip(bot, action, specs)
+        if op == "remove_build":
+            _reject_unknown_keys(request, {"op", "bot", "build_id"})
+            bot = validate_bot_name(request.get("bot"))
+            build_id = validate_release_id(request.get("build_id"))
+            self.executor.remove_build(bot, build_id)
+            return {"removed": build_id}
         if op == "install_tree":
             _reject_unknown_keys(request, {"op", "bot", "source"})
             bot = validate_bot_name(request.get("bot"))
@@ -398,6 +456,91 @@ def _run(
         timeout=120,
         check=False,
     )
+
+
+def _bot_run_env(entry: pwd.struct_passwd) -> dict[str, str]:
+    # A child that runs as a bot user gets a minimal environment:
+    # nothing of the manager's (PYTHONPATH above all) may leak in, and
+    # ssh must fail fast, never prompt (a pip VCS dependency would
+    # otherwise be able to stall the operation).
+    return {
+        "HOME": entry.pw_dir,
+        "USER": entry.pw_name,
+        "LOGNAME": entry.pw_name,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=15",
+    }
+
+
+def _user_ids(entry: pwd.struct_passwd) -> tuple[int | None, int | None]:
+    """The (uid, gid) to spawn a bot-user child with: the bot's own
+    when the helper runs as root; no switch when the helper already
+    runs as that user (single-user direct mode); an error otherwise."""
+    if os.geteuid() == 0:
+        return entry.pw_uid, entry.pw_gid
+    if entry.pw_uid != os.geteuid():
+        raise RuntimeError(f"cannot run as {entry.pw_name}: the helper is not root")
+    return None, None
+
+
+def _kill_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
+def _run_as_user_logged(
+    argv: list[str], entry: pwd.struct_passwd, log: TextIO, timeout: int
+) -> int:
+    """Run argv as the bot user with output appended to the deploy
+    log; raise RuntimeError on timeout, else return the exit code."""
+    uid, gid = _user_ids(entry)
+    proc: subprocess.Popen[bytes] = subprocess.Popen(
+        argv,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env=_bot_run_env(entry),
+        start_new_session=True,
+        umask=0o022,
+        user=uid,
+        group=gid,
+    )
+    try:
+        return int(proc.wait(timeout=timeout))
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.wait()
+        raise RuntimeError(
+            f"command timed out after {timeout}s: {argv[0]}"
+        ) from None
+
+
+def _run_as_user_capture(
+    argv: list[str], entry: pwd.struct_passwd, timeout: int
+) -> tuple[int, str]:
+    """Run argv as the bot user and capture its combined output. A
+    timeout is reported as exit code -1 with the note as the output,
+    so callers keep their (ok, output) shape."""
+    uid, gid = _user_ids(entry)
+    proc: subprocess.Popen[str] = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=_bot_run_env(entry),
+        start_new_session=True,
+        umask=0o022,
+        user=uid,
+        group=gid,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.communicate()
+        return -1, f"command timed out after {timeout}s: {argv[0]}"
+    return int(proc.returncode or 0), out or ""
 
 
 def _user_exists(user: str) -> bool:
@@ -526,39 +669,214 @@ class SystemExecutor:
     def publish_current(self, bot: str, build_id: str) -> None:
         """Hand a built tree to the bot's group (PLAN 2.4).
 
-        The deploy worker runs as the manager user and builds the tree
-        as manager-owned files under releases/.build-<id>; only root
-        may change their group to the bot's group (the manager is not
-        a member of it, and a non-owner chown is EPERM), so publishing
-        lives here. The tree becomes the bot's live current/, so —
-        unlike an archived release — the group gets full access:
-        directories 0770, files 0770 when executable else 0660.
-        Symlinks are never followed or modified, so a tree cannot
-        redirect the chown/chmod outside itself.
+        A build tree mixes manager-owned files (the fetched sources,
+        the venv skeleton) with bot-owned ones (everything pip wrote,
+        which runs as the bot user); only root may normalize ownership
+        to the manager with the bot's group (the manager is not a
+        member of that group, and a non-owner chown is EPERM), so
+        publishing lives here. The tree becomes the bot's live
+        current/, so — unlike an archived release — the group gets
+        full access: directories 0770, files 0770 when executable
+        else 0660. Symlinks are never followed or modified, so a tree
+        cannot redirect the chown/chmod outside itself.
         """
         validate_release_id(build_id)
         try:
             gid = pwd.getpwnam(username_for(bot)).pw_gid
         except KeyError:
             raise RuntimeError(f"no OS user for bot {bot!r}") from None
+        manager_uid = os.stat(self.root).st_uid
         base = self.root / "bots" / bot / "releases" / f".build-{build_id}"
         if base.is_symlink() or not base.is_dir():
             raise RuntimeError(f"build tree missing: {base}")
         for dirpath, _dirnames, filenames in os.walk(base):
             dir_path = Path(dirpath)
-            os.chown(dir_path, -1, gid, follow_symlinks=False)
+            os.chown(dir_path, manager_uid, gid, follow_symlinks=False)
             os.chmod(dir_path, 0o770, follow_symlinks=False)
             for name in filenames:
                 file_path = dir_path / name
                 st = os.lstat(file_path)
                 if stat.S_ISLNK(st.st_mode):
                     continue
-                os.chown(file_path, -1, gid, follow_symlinks=False)
+                os.chown(file_path, manager_uid, gid, follow_symlinks=False)
                 os.chmod(
                     file_path,
                     0o770 if st.st_mode & 0o111 else 0o660,
                     follow_symlinks=False,
                 )
+
+    def _bot_entry(self, bot: str) -> pwd.struct_passwd:
+        try:
+            return pwd.getpwnam(username_for(bot))
+        except KeyError:
+            raise RuntimeError(f"no OS user for bot {bot!r}") from None
+
+    def build_pip(
+        self, bot: str, build_id: str, source: str, packages_text: str, specs: list[str]
+    ) -> None:
+        """Install a build tree's packages as the bot's OS user.
+
+        pip builds sdist packages by executing their setup code, so
+        pip must never run with the manager's privileges over a tree
+        the bot supplied: the installs here run as bm-<bot>, which
+        confines any build-time code to the bot's own account. The
+        tree was created by the manager, so its ownership is handed
+        to the bot user for the build; publish_current normalizes
+        the finished tree back to manager ownership.
+        Output goes to the deploy log, like the worker's own steps.
+        A failed build removes the build tree (it now holds bot-owned
+        files the manager could not fully delete itself).
+        """
+        validate_release_id(build_id)
+        bot_dir = self.root / "bots" / bot
+        build_dir = bot_dir / "releases" / f".build-{build_id}"
+        if build_dir.is_symlink() or not build_dir.is_dir():
+            raise RuntimeError(f"build tree missing: {build_dir}")
+        venv_dir = build_dir / ".venv"
+        if venv_dir.is_symlink() or not venv_dir.is_dir():
+            raise RuntimeError(f"build venv missing: {venv_dir}")
+        venv_python = venv_dir / "bin" / "python"
+        if not venv_python.exists():
+            raise RuntimeError(f"build venv python missing: {venv_python}")
+        entry = self._bot_entry(bot)
+        # The build tree was created by the manager under its private
+        # umask, so the bot user may not even traverse into it, let
+        # alone read the requirements or write the venv: hand the
+        # whole tree over for the build. publish_current normalizes
+        # the finished tree back to manager ownership. Links are
+        # chowned as links, never followed.
+        for dirpath, _dirnames, filenames in os.walk(build_dir):
+            os.chown(dirpath, entry.pw_uid, entry.pw_gid, follow_symlinks=False)
+            for name in filenames:
+                os.chown(
+                    Path(dirpath) / name,
+                    entry.pw_uid,
+                    entry.pw_gid,
+                    follow_symlinks=False,
+                )
+        log_path = bot_dir / "releases" / f"{build_id}.deploy.log"
+        frozen_req = build_dir / ".packages.req"
+        try:
+            with open(log_path, "a", encoding="utf-8") as log:
+                steps: list[list[str]] = []
+                if source == "requirements":
+                    steps.append(
+                        [
+                            str(venv_python),
+                            "-m",
+                            "pip",
+                            "install",
+                            "--disable-pip-version-check",
+                            "-r",
+                            str(build_dir / "requirements.txt"),
+                        ]
+                    )
+                elif source == "packages":
+                    if packages_text.strip():
+                        frozen_req.write_text(packages_text, encoding="utf-8")
+                        os.chown(frozen_req, entry.pw_uid, entry.pw_gid)
+                        steps.append(
+                            [
+                                str(venv_python),
+                                "-m",
+                                "pip",
+                                "install",
+                                "--disable-pip-version-check",
+                                "-r",
+                                str(frozen_req),
+                            ]
+                        )
+                    else:
+                        log.write(
+                            "archived state had no packages; venv left bare\n"
+                        )
+                elif not specs:
+                    log.write("no requirements.txt; venv left bare\n")
+                if specs:
+                    steps.append(
+                        [
+                            str(venv_python),
+                            "-m",
+                            "pip",
+                            "install",
+                            "--disable-pip-version-check",
+                            *specs,
+                        ]
+                    )
+                for argv in steps:
+                    log.write(f"$ {' '.join(argv)}\n")
+                    log.flush()
+                    returncode = _run_as_user_logged(argv, entry, log, timeout=900)
+                    if returncode != 0:
+                        raise RuntimeError(
+                            f"command failed ({returncode}): {argv[0]}"
+                        )
+                if specs:
+                    log.write(f"extra packages installed: {', '.join(specs)}\n")
+        except Exception:
+            _make_removable(build_dir)
+            shutil.rmtree(build_dir, ignore_errors=True)
+            raise
+        finally:
+            frozen_req.unlink(missing_ok=True)
+
+    def venv_pip(
+        self, bot: str, action: str, specs: list[str]
+    ) -> dict[str, object]:
+        """Run the live venv's pip as the bot's OS user.
+
+        The venv lives in the bot's current/ tree, whose files the
+        bot's group can write — a bot could replace parts of its own
+        venv, so the manager must never execute the venv's python
+        itself. Every pip verb (install, uninstall, list, freeze)
+        therefore runs as bm-<bot> through here.
+        """
+        venv_python = self.root / "bots" / bot / "current" / ".venv" / "bin" / "python"
+        if not venv_python.exists():
+            if action == "list":
+                return {"returncode": 0, "output": "[]"}
+            if action == "freeze":
+                return {"returncode": 0, "output": ""}
+            raise RuntimeError(
+                "this bot has no virtual environment yet; "
+                "deploy a release first"
+            )
+        entry = self._bot_entry(bot)
+        base = [str(venv_python), "-m", "pip"]
+        timeout = 600
+        if action == "install":
+            argv = [*base, "install", "--disable-pip-version-check", *specs]
+        elif action == "uninstall":
+            from botmgr.packages import package_name
+
+            argv = [
+                *base,
+                "uninstall",
+                "-y",
+                *[package_name(spec) for spec in specs],
+            ]
+        elif action == "list":
+            argv = [*base, "list", "--format=json", "--disable-pip-version-check"]
+            timeout = 60
+        else:  # freeze
+            argv = [*base, "freeze", "--disable-pip-version-check"]
+            timeout = 120
+        returncode, output = _run_as_user_capture(argv, entry, timeout)
+        if action in ("install", "uninstall"):
+            output = output[-4000:]
+        return {"returncode": returncode, "output": output}
+
+    def remove_build(self, bot: str, build_id: str) -> None:
+        """Remove a build tree, including any bot-owned files a
+        failed or timed-out build left in it (the manager cannot
+        unlink inside bot-owned directories itself)."""
+        validate_release_id(build_id)
+        target = self.root / "bots" / bot / "releases" / f".build-{build_id}"
+        if target.is_symlink():
+            raise RuntimeError(f"refusing a symlinked build tree: {target}")
+        if target.exists():
+            _make_removable(target)
+            shutil.rmtree(target, ignore_errors=True)
 
     def swap_current(self, bot: str, build_id: str) -> None:
         """Replace the bot's current/ with a published build tree.

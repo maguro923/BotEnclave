@@ -204,6 +204,41 @@ class HelperClient:
             {"op": "remove_deploy_log", "bot": bot, "release_id": release_id}
         )
 
+    def build_pip(
+        self,
+        bot: str,
+        build_id: str,
+        source: str,
+        packages: str,
+        specs: list[str],
+    ) -> None:
+        self._call(
+            {
+                "op": "build_pip",
+                "bot": bot,
+                "build_id": build_id,
+                "source": source,
+                "packages": packages,
+                "specs": specs,
+            }
+        )
+
+    def venv_pip(
+        self, bot: str, action: str, specs: list[str] | None = None
+    ) -> tuple[int, str]:
+        result = self._call(
+            {
+                "op": "venv_pip",
+                "bot": bot,
+                "action": action,
+                "specs": list(specs or []),
+            }
+        )
+        return int(result["returncode"]), str(result["output"])
+
+    def remove_build(self, bot: str, build_id: str) -> None:
+        self._call({"op": "remove_build", "bot": bot, "build_id": build_id})
+
     def tree_fingerprint(self, bot: str, target: str) -> str | None:
         result = self._call(
             {"op": "tree_fingerprint", "bot": bot, "target": target}
@@ -339,6 +374,11 @@ class ConsoleStream:
             self._proc.terminate()
 
 
+# Operations that run pip as the bot user legitimately take minutes;
+# every other helper request answers in seconds.
+_LONG_TIMEOUTS = {"build_pip": 1000, "venv_pip": 700}
+
+
 def subprocess_transport(
     command: list[str], root: Path, package_dir: Path | None = None
 ) -> Transport:
@@ -353,7 +393,7 @@ def subprocess_transport(
             input=json.dumps(request),
             capture_output=True,
             text=True,
-            timeout=130,
+            timeout=_LONG_TIMEOUTS.get(str(request.get("op")), 130),
             env=env,
             check=False,
         )

@@ -94,6 +94,20 @@ class FakeExecutor:
         self.calls.append(("tree_fingerprint", (bot, target)))
         return "fp-deadbeef"
 
+    def build_pip(
+        self, bot: str, build_id: str, source: str, packages: str, specs: list[str]
+    ) -> None:
+        self.calls.append(("build_pip", (bot, build_id, source, packages, specs)))
+
+    def venv_pip(
+        self, bot: str, action: str, specs: list[str]
+    ) -> dict[str, object]:
+        self.calls.append(("venv_pip", (bot, action, specs)))
+        return {"returncode": 0, "output": "done"}
+
+    def remove_build(self, bot: str, build_id: str) -> None:
+        self.calls.append(("remove_build", (bot, build_id)))
+
     def install_tree(self, bot: str, source: str) -> dict[str, object]:
         self.calls.append(("install_tree", (bot, source)))
         return {"files": 2, "bytes": 42}
@@ -482,6 +496,93 @@ def test_deploy_log_and_fingerprint_dispatch(
     ):
         bad = h.handle({"op": op, "bot": "alpha", **req})
         assert bad["ok"] is False, op
+
+
+def test_pip_ops_dispatch(helper: tuple[Helper, FakeExecutor]) -> None:
+    h, ex = helper
+    rid = "20261127T010203-ab12"
+    resp = h.handle(
+        {
+            "op": "build_pip",
+            "bot": "alpha",
+            "build_id": rid,
+            "source": "requirements",
+            "packages": "",
+            "specs": ["requests>=2"],
+        }
+    )
+    assert resp == {"ok": True, "result": {"built": rid}}
+    assert (
+        "build_pip",
+        ("alpha", rid, "requirements", "", ["requests>=2"]),
+    ) in ex.calls
+    resp = h.handle(
+        {"op": "venv_pip", "bot": "alpha", "action": "install", "specs": ["numpy"]}
+    )
+    assert resp == {"ok": True, "result": {"returncode": 0, "output": "done"}}
+    assert ("venv_pip", ("alpha", "install", ["numpy"])) in ex.calls
+    resp = h.handle({"op": "remove_build", "bot": "alpha", "build_id": rid})
+    assert resp == {"ok": True, "result": {"removed": rid}}
+    assert ("remove_build", ("alpha", rid)) in ex.calls
+
+
+def test_pip_ops_reject_bad_requests(helper: tuple[Helper, FakeExecutor]) -> None:
+    h, _ex = helper
+    rid = "20261127T010203-ab12"
+    bad_requests: list[dict[str, object]] = [
+        # Unknown build source.
+        {"op": "build_pip", "bot": "alpha", "build_id": rid, "source": "ftp"},
+        # A spec carrying a pip option is refused by validation.
+        {
+            "op": "build_pip",
+            "bot": "alpha",
+            "build_id": rid,
+            "source": "none",
+            "specs": ["--index-url", "https://evil.example"],
+        },
+        # A direct-URL spec is refused.
+        {
+            "op": "venv_pip",
+            "bot": "alpha",
+            "action": "install",
+            "specs": ["https://example.com/pkg.tar.gz"],
+        },
+        # Unknown pip action.
+        {"op": "venv_pip", "bot": "alpha", "action": "download", "specs": []},
+        # Specs make no sense for list/freeze.
+        {"op": "venv_pip", "bot": "alpha", "action": "list", "specs": ["numpy"]},
+        # Traversal in the build id.
+        {"op": "remove_build", "bot": "alpha", "build_id": "../escape"},
+        # Unknown fields are refused.
+        {
+            "op": "venv_pip",
+            "bot": "alpha",
+            "action": "freeze",
+            "specs": [],
+            "shell": "id",
+        },
+    ]
+    for req in bad_requests:
+        resp = h.handle(req)
+        assert resp["ok"] is False, req
+
+
+def test_bot_run_env_is_minimal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The environment for bot-user children is built from scratch:
+    the manager's PYTHONPATH must not leak into a pip run (pip would
+    treat the manager's packages as installed in the bot's venv)."""
+    import os
+    import pwd
+
+    from botmgr import helperd
+
+    monkeypatch.setenv("PYTHONPATH", "/manager/site-packages")
+    monkeypatch.setenv("PYTHONHOME", "/manager")
+    entry = pwd.getpwuid(os.getuid())
+    env = helperd._bot_run_env(entry)
+    assert "PYTHONPATH" not in env
+    assert "PYTHONHOME" not in env
+    assert env["HOME"] == entry.pw_dir
 
 
 def test_system_executor_deploy_log_ops(tmp_path: Path) -> None:

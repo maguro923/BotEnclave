@@ -99,6 +99,137 @@ def test_user_lifecycle_and_dir_permissions(helper: Helper) -> None:
     assert releases.stat().st_uid == 0
 
 
+_PROBE_BACKEND = '''
+import base64
+import hashlib
+import os
+import zipfile
+
+CANARY = __CANARY__
+MARKER = __MARKER__
+
+
+def _probe():
+    try:
+        with open(CANARY) as fh:
+            fh.read()
+        canary = "read"
+    except OSError:
+        canary = "denied"
+    with open(MARKER, "w") as fh:
+        fh.write("uid=%d canary=%s" % (os.getuid(), canary))
+
+
+def _row(name, data):
+    digest = (
+        base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    return "%s,sha256=%s,%d" % (name, digest, len(data))
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    _probe()
+    files = {
+        "probepkg/__init__.py": b"VALUE = 1\\n",
+        "probepkg-0.1.dist-info/METADATA": (
+            b"Metadata-Version: 2.1\\nName: probepkg\\nVersion: 0.1\\n"
+        ),
+        "probepkg-0.1.dist-info/WHEEL": (
+            b"Wheel-Version: 1.0\\nGenerator: probe\\n"
+            b"Root-Is-Purelib: true\\nTag: py3-none-any\\n"
+        ),
+    }
+    rows = [_row(name, data) for name, data in files.items()]
+    rows.append("probepkg-0.1.dist-info/RECORD,,")
+    files["probepkg-0.1.dist-info/RECORD"] = ("\\n".join(rows) + "\\n").encode()
+    name = "probepkg-0.1-py3-none-any.whl"
+    with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as zf:
+        for arc, data in files.items():
+            zf.writestr(arc, data)
+    return name
+'''
+
+
+def test_build_pip_runs_package_code_as_the_bot_user(
+    helper: Helper, tmp_path: Path
+) -> None:
+    """Regression test for the pip privilege escalation: code that
+    runs while pip builds a deploy's requirements must run as the
+    bot's OS user, never as the manager. The crafted package uses an
+    in-tree PEP 517 backend (no network, no setuptools needed); its
+    build hook records its uid and whether it could read a
+    manager-only canary file."""
+    helper.handle({"op": "create_user", "bot": BOT_A})
+    helper.handle({"op": "ensure_layout", "bot": BOT_A})
+    bot_uid = int(
+        subprocess.run(
+            ["id", "-u", f"bm-{BOT_A}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+    root = helper.root
+    bot_dir = root / "bots" / BOT_A
+    build_id = "20261203T000000-ab12"
+    build = bot_dir / "releases" / f".build-{build_id}"
+    build.mkdir(parents=True)
+    canary = root / "canary.txt"
+    canary.write_text("manager-only\n", encoding="utf-8")
+    canary.chmod(0o600)
+    # The marker lands inside the venv: build_pip hands that tree to
+    # the bot user, so the build hook can write there — and only
+    # there.
+    marker = build / ".venv" / "probe-marker.txt"
+    # The crafted package lives inside the build tree, like any
+    # local path a real requirements.txt would reference.
+    pkg = build / "probepkg-src"
+    pkg.mkdir()
+    (pkg / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbackend-path = ["."]\n'
+        'build-backend = "probe_backend"\n',
+        encoding="utf-8",
+    )
+    backend = _PROBE_BACKEND.replace("__CANARY__", repr(str(canary)))
+    backend = backend.replace("__MARKER__", repr(str(marker)))
+    (pkg / "probe_backend.py").write_text(backend, encoding="utf-8")
+    (build / "bot.py").write_text("print('hi')\n", encoding="utf-8")
+    (build / "requirements.txt").write_text(f"{pkg}\n", encoding="utf-8")
+    # The venv skeleton, as the deploy worker (manager) creates it.
+    # A system interpreter builds it: the bot user must be able to
+    # execute the venv's python, which it could not if the binary
+    # lived under the test process's private home (production uses
+    # system-wide interpreters for the same reason).
+    subprocess.run(
+        ["/usr/bin/python3", "-m", "venv", str(build / ".venv")],
+        check=True,
+        capture_output=True,
+        timeout=300,
+    )
+    resp = helper.handle(
+        {
+            "op": "build_pip",
+            "bot": BOT_A,
+            "build_id": build_id,
+            "source": "requirements",
+            "packages": "",
+            "specs": [],
+        }
+    )
+    assert resp["ok"] is True, resp
+    assert marker.read_text(encoding="utf-8") == f"uid={bot_uid} canary=denied"
+    installed = list((build / ".venv").rglob("site-packages/probepkg/__init__.py"))
+    assert installed, "the built package must land in the build venv"
+    # remove_build cleans up even the bot-owned venv files.
+    resp = helper.handle(
+        {"op": "remove_build", "bot": BOT_A, "build_id": build_id}
+    )
+    assert resp["ok"] is True, resp
+    assert not build.exists()
+
+
 def test_sleeper_runs_as_bot_user_and_stops(helper: Helper) -> None:
     helper.handle({"op": "create_user", "bot": BOT_A})
     identity = start(helper, BOT_A, "sleeper.py")
