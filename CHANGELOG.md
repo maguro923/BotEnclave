@@ -38,6 +38,18 @@
   request body was abandoned as soon as the cap was hit. The body
   is now drained (up to a bound) and the client receives the
   intended 413.
+- Fixed: the console's "run a file" picker always reported that
+  current/ was empty: it still listed the abolished data/ folder
+  after the layout rework. It now lists current/ (skipping the
+  .venv subtree).
+- Added: the bot list shows each bot's disk usage and, for
+  running bots, how long it has been up. Both refresh live with
+  the state badges.
+- Changed: buttons that cannot do anything are now disabled and
+  visibly dimmed — Start for a bot that is already running or
+  has no launch command, Stop for a bot that is not running —
+  on the bot list and on each bot's page, following live state
+  changes.
 - Fixed (security): pip no longer runs with the manager's
   privileges. pip builds sdist packages by executing their setup
   code, so a crafted requirements.txt in a guest's deploy could
