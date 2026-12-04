@@ -35,6 +35,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from botmgr import pkgstore
+
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*[a-z0-9+]$|^[a-z0-9]$")
 MAX_NAME_LENGTH = 64
 # A first-run update fetches the full index set; on a slow mirror
@@ -371,6 +373,13 @@ def rebuild(
                 }
             )
         _strip_privilege_bits(staging)
+        # Identical files across bots share one physical copy in
+        # the content-addressed store; the tree keeps hardlinks, so
+        # its layout (and the launcher's view of it) is unchanged.
+        try:
+            pkgstore.intern_tree(root, staging)
+        except OSError as exc:
+            return False, f"could not intern the sysroot files: {exc}"
         old = base / ".old"
         shutil.rmtree(old, ignore_errors=True)
         if target.exists():
@@ -388,6 +397,12 @@ def rebuild(
         output = "\n".join(
             notes + [f"installed {len(packages)} packages into the sysroot"]
         )
+        # Reclaim store entries the swap just orphaned. A sweep
+        # failure never fails the rebuild that already succeeded.
+        try:
+            pkgstore.sweep(root)
+        except OSError:
+            pass
         return True, output
     finally:
         shutil.rmtree(work, ignore_errors=True)

@@ -125,6 +125,26 @@ def test_rebuild_success_installs_and_records_manifest(
     ]
 
 
+def test_rebuild_interns_files_into_the_shared_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from botmgr import pkgstore
+
+    monkeypatch.setattr(syspackages, "_run", _fake_apt_ok)
+    monkeypatch.setattr(syspackages.subprocess, "run", _fake_dpkg)
+    inodes = []
+    for bot in ("alpha", "beta"):
+        _prepare_base(tmp_path, bot)
+        ok, output = syspackages.rebuild(tmp_path, bot, ["fakepkg"])
+        assert ok, output
+        tool = syspackages.tree_dir(tmp_path, bot) / "usr" / "bin" / "faketool"
+        info = tool.lstat()
+        inodes.append((info.st_dev, info.st_ino))
+    # Both bots' trees link the one physical copy in the store.
+    assert inodes[0] == inodes[1]
+    assert inodes[0] in pkgstore.store_inodes(tmp_path)
+
+
 def test_rebuild_failure_keeps_previous_sysroot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
