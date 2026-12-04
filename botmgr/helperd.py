@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
-from botmgr import fileops, procident, relstore, syspackages
+from botmgr import fileops, pkgstore, procident, relstore, syspackages
 from botmgr.launcher import config_from_json, format_env_text, parse_env_text
 from botmgr.procident import ProcessIdentity
 
@@ -1570,14 +1570,24 @@ class SystemExecutor:
             raise RuntimeError(f"clear-history failed: {proc.stderr.strip()}")
 
     def disk_usage(self, bot: str) -> int:
+        # A file interned in the shared package store counts toward
+        # this bot only while this bot is its sole user (link count
+        # two: the store's name and this bot's). Once another bot
+        # links the same content, the bytes are shared and count
+        # toward no single bot — so a bot's figure stays close to
+        # the space deleting that bot would free.
+        shared = pkgstore.store_inodes(self.root)
         total = 0
         base = self.root / "bots" / bot
         for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
             for name in filenames:
                 try:
-                    total += os.lstat(os.path.join(dirpath, name)).st_size
+                    info = os.lstat(os.path.join(dirpath, name))
                 except OSError:
                     continue
+                if (info.st_dev, info.st_ino) in shared and info.st_nlink > 2:
+                    continue
+                total += info.st_size
         return total
 
     # -- file management (PLAN 2.8; validation lives in botmgr.fileops) ------
