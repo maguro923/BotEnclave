@@ -111,6 +111,18 @@ zones are `current` (editable), `logs` and `releases` (read-only),
 and `current/.venv` is protected against file operations;
 a release deployed in the meantime likewise refuses the commit.
 
+System packages give each bot a sysroot of extracted .deb files.
+Because the dependency closure is resolved against an empty dpkg
+status, the base libraries are identical between bots, so the
+extracted files are interned into a content-addressed store at
+`pkgstore/` in the data root (manager-owned, mode 0700) and the
+sysroot entries become hardlinks to it. A file enters a sysroot
+only through that bot's own declared package list — the store is
+matched by SHA-256 against what the bot's own rebuild just
+extracted, so it supplies capacity, never content — and the shared
+inodes are manager-owned without bot write permission. Entries no
+sysroot links to are swept after each rebuild.
+
 ## Security design
 
 **Threat model.** Assets: bot secrets (e.g. Discord tokens), panel

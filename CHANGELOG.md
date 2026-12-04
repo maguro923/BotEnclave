@@ -38,6 +38,15 @@
   request body was abandoned as soon as the cap was hit. The body
   is now drained (up to a bound) and the client receives the
   intended 413.
+- Changed: system-package sysroots now share their files through
+  a content-addressed store. Identical files (most of the
+  dependency closure) are stored once under pkgstore/ in the data
+  root and hardlinked into each bot's sysroot, so a second bot
+  installing the same tool costs only its unique files. The store
+  is manager-owned and not traversable by bots, the shared files
+  carry no bot write permission, and a file is only ever linked
+  into a sysroot when that bot's own rebuild extracted
+  byte-identical content.
 - Changed: release storage is now content-addressed. An archive
   is a manifest of the tree's files (each with its SHA-256) plus
   the environment freeze; the contents live once in a per-bot
