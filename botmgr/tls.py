@@ -19,6 +19,11 @@ also regenerates them immediately. Pairs created before this policy
 (their validity span is far longer than 31 days) are rotated once
 at startup, so existing installs converge on monthly renewal.
 
+Keys are RSA-4096. Elliptic-curve keys are no longer generated;
+a pair whose key is not RSA is rotated at startup under the same
+convergence rule, so existing installs move to RSA without any
+operator action.
+
 The certificate is not a secret (mode 644); the key is mode 600 and
 never leaves the host. Browsers warn on first visit because the
 certificate is self-signed — the trust bootstrap is the same shell
@@ -46,13 +51,22 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 CERT_FILENAME = "tls-cert.pem"
 KEY_FILENAME = "tls-key.pem"
 _VALIDITY_DAYS = 31  # short-lived, renewed monthly (see module docstring)
 _RENEW_WITHIN_DAYS = 7
+_RSA_BITS = 4096
+
+# Certificates are only ever built for RSA keys (generated here) or,
+# in sealed mode, for a delivered key of either supported type.
+_AnyKey = ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey
+
+
+def _new_key() -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(public_exponent=65537, key_size=_RSA_BITS)
 
 # TLS 1.2 suites: AEAD only (GCM / ChaCha20-Poly1305), all with ECDHE
 # forward secrecy. CBC and static-RSA suites are excluded by omission.
@@ -141,30 +155,38 @@ def _san_values() -> tuple[list[str], list[ipaddress.IPv4Address | ipaddress.IPv
     return sorted(names), sorted(addresses, key=str)
 
 
-def _load_or_create_key(key_path: Path) -> ec.EllipticCurvePrivateKey:
+def _load_or_create_key(key_path: Path) -> rsa.RSAPrivateKey:
     if key_path.exists():
-        return serialization.load_pem_private_key(
+        loaded = serialization.load_pem_private_key(
             key_path.read_bytes(), password=None
-        )  # type: ignore[return-value]
-    key = ec.generate_private_key(ec.SECP256R1())
-    pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
+        )
+        if isinstance(loaded, rsa.RSAPrivateKey):
+            return loaded
+        # A pre-RSA-policy key: replace it. This path runs when the
+        # certificate is missing too, so nothing depends on it yet.
+        key = _new_key()
+        _atomic_write(key_path, _key_pem(key), 0o600)
+        return key
+    key = _new_key()
+    pem = _key_pem(key)
     try:
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        # A concurrent first start won; use its key.
-        return serialization.load_pem_private_key(
+        # A concurrent first start won; use its key if it is RSA.
+        loaded = serialization.load_pem_private_key(
             key_path.read_bytes(), password=None
-        )  # type: ignore[return-value]
+        )
+        if isinstance(loaded, rsa.RSAPrivateKey):
+            return loaded
+        key = _new_key()
+        _atomic_write(key_path, _key_pem(key), 0o600)
+        return key
     with os.fdopen(fd, "wb") as fh:
         fh.write(pem)
     return key
 
 
-def _build_cert_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
+def _build_cert_pem(key: _AnyKey) -> bytes:
     names, addresses = _san_values()
     san: list[x509.GeneralName] = [x509.DNSName(n) for n in names]
     san += [x509.IPAddress(a) for a in addresses]
@@ -210,7 +232,7 @@ def _build_cert_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
     return cert.public_bytes(serialization.Encoding.PEM)
 
 
-def _write_cert(cert_path: Path, key: ec.EllipticCurvePrivateKey) -> None:
+def _write_cert(cert_path: Path, key: _AnyKey) -> None:
     pem = _build_cert_pem(key)
     try:
         fd = os.open(cert_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -234,7 +256,7 @@ def _atomic_write(path: Path, data: bytes, mode: int) -> None:
         raise
 
 
-def _key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
+def _key_pem(key: _AnyKey) -> bytes:
     return key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
@@ -249,7 +271,7 @@ def _generate_pair(cert_path: Path, key_path: Path) -> None:
     mismatched pair, which the next ensure_tls_material repairs by
     re-issuing the certificate for the key on disk.
     """
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = _new_key()
     _atomic_write(key_path, _key_pem(key), 0o600)
     _atomic_write(cert_path, _build_cert_pem(key), 0o644)
 
@@ -270,13 +292,24 @@ def _validity_span(cert_path: Path) -> datetime.timedelta | None:
     return cert.not_valid_after_utc - cert.not_valid_before_utc
 
 
+def _cert_key_is_rsa(cert_path: Path) -> bool:
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return isinstance(cert.public_key(), rsa.RSAPublicKey)
+
+
 def tls_needs_rotation(
     cert_path: Path, *, now: datetime.datetime | None = None
 ) -> bool:
-    """True when the certificate is unreadable, expired, or within
-    the renewal window."""
+    """True when the certificate is unreadable, expired, within the
+    renewal window, or not an RSA certificate (pre-policy pairs
+    converge on RSA at the next check)."""
     not_after = cert_not_after(cert_path)
     if not_after is None:
+        return True
+    if not _cert_key_is_rsa(cert_path):
         return True
     now = now or datetime.datetime.now(datetime.UTC)
     return not_after - now <= datetime.timedelta(days=_RENEW_WITHIN_DAYS)
@@ -324,7 +357,10 @@ def ensure_tls_material(root: Path) -> tuple[Path, Path]:
             loaded = serialization.load_pem_private_key(
                 key_path.read_bytes(), password=None
             )
-            assert isinstance(loaded, ec.EllipticCurvePrivateKey)
+            if not isinstance(loaded, rsa.RSAPrivateKey):
+                # A non-RSA key is never re-issued for: fall through
+                # to a full regeneration with an RSA pair.
+                raise TypeError("existing key is not RSA")
             _atomic_write(cert_path, _build_cert_pem(loaded), 0o644)
             _log("re-issued the certificate for the existing key")
         except Exception:  # noqa: BLE001 - fall through to full renewal
@@ -335,6 +371,8 @@ def ensure_tls_material(root: Path) -> tuple[Path, Path]:
     legacy = span is not None and span > datetime.timedelta(
         days=_VALIDITY_DAYS + 9
     )
+    if not _cert_key_is_rsa(cert_path):
+        legacy = True
     if legacy or tls_needs_rotation(cert_path):
         # Legacy pairs predate the short-lived policy (their span is
         # far longer than 31 days): rotate once at startup so every
@@ -378,8 +416,8 @@ def ensure_cert_for_key(root: Path, key_path: Path) -> Path:
     if usable:
         return cert_path
     key = serialization.load_pem_private_key(key_path.read_bytes(), None)
-    if not isinstance(key, ec.EllipticCurvePrivateKey):
-        raise TypeError("delivered TLS key is not an EC private key")
+    if not isinstance(key, rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey):
+        raise TypeError("delivered TLS key is not a supported private key")
     _write_cert(cert_path, key)
     _log(
         "certificate reissued for the sealed TLS key "

@@ -150,10 +150,10 @@ def test_rotate_tls_material_only_when_due(
 
 def test_mismatched_pair_is_repaired(tmp_path: Path) -> None:
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric import rsa
 
     cert_path, key_path = ensure_tls_material(tmp_path)
-    other = ec.generate_private_key(ec.SECP256R1())
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_path.write_bytes(
         other.private_bytes(
             serialization.Encoding.PEM,
@@ -288,3 +288,53 @@ def test_ensure_cert_for_key_repairs_missing_cert(tmp_path: Path) -> None:
     from botmgr.tls import build_server_context
 
     assert build_server_context(cert_path, key_path) is not None
+
+
+def _load_key(key_path: Path):  # type: ignore[no-untyped-def]
+    from cryptography.hazmat.primitives import serialization
+
+    return serialization.load_pem_private_key(
+        key_path.read_bytes(), password=None
+    )
+
+
+def test_generated_key_is_rsa_4096(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    _cert_path, key_path = ensure_tls_material(tmp_path)
+    key = _load_key(key_path)
+    assert isinstance(key, rsa.RSAPrivateKey)
+    assert key.key_size == 4096
+
+
+def test_ec_pair_is_rotated_to_rsa(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    from botmgr.tls import _build_cert_pem
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    (tmp_path / "tls-key.pem").write_bytes(
+        ec_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    (tmp_path / "tls-cert.pem").write_bytes(_build_cert_pem(ec_key))
+
+    cert_path, key_path = ensure_tls_material(tmp_path)
+    assert isinstance(_load_key(key_path), rsa.RSAPrivateKey)
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    assert isinstance(cert.public_key(), rsa.RSAPublicKey)
+
+
+def test_ec_certificate_needs_rotation(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from botmgr.tls import _build_cert_pem, tls_needs_rotation
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    cert_path = tmp_path / "tls-cert.pem"
+    cert_path.write_bytes(_build_cert_pem(ec_key))
+    assert tls_needs_rotation(cert_path) is True
