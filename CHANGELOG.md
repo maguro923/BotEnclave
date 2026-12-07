@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added: audit log entries now record the source IP address of
+  the request that caused them. The audit page shows it in a new
+  column and keyword search matches it. Entries written outside a
+  request (startup, background loops) carry no address.
 - Fixed: the login-failure counter behind the account lockout is
   now incremented with a single atomic UPDATE statement. Parallel
   failed attempts previously used a read-modify-write that could
