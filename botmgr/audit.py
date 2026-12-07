@@ -3,8 +3,9 @@
 Each line is a JSON object carrying the hash of the previous line, so
 later edits to the file are detectable (within one host's trust boundary;
 the plan is explicit that this detects, not prevents, tampering by root).
-Only metadata is recorded: actor, action, target, and the fact something
-happened — never secret values or console content.
+Only metadata is recorded: actor, action, target, the source address
+the request came from, and the fact something happened — never secret
+values or console content.
 """
 
 from __future__ import annotations
@@ -15,9 +16,18 @@ import os
 import sqlite3
 import threading
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 GENESIS = "0" * 64
+
+# The client address of the request currently being served, set by
+# the web app's middleware so every audit entry written while
+# handling that request carries its source. Empty outside a request
+# (startup work, background loops, the CLI).
+client_ip_context: ContextVar[str] = ContextVar(
+    "botenclave_client_ip", default=""
+)
 
 
 class AuditMirror:
@@ -32,16 +42,28 @@ class AuditMirror:
             "CREATE TABLE IF NOT EXISTS audit_mirror ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL,"
             " actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL,"
-            " detail TEXT NOT NULL, hash TEXT NOT NULL)"
+            " detail TEXT NOT NULL, hash TEXT NOT NULL,"
+            " ip TEXT NOT NULL DEFAULT '')"
         )
+        columns = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(audit_mirror)")
+        }
+        if "ip" not in columns:
+            # A mirror created before the ip column existed.
+            self._conn.execute(
+                "ALTER TABLE audit_mirror"
+                " ADD COLUMN ip TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.commit()
         self._lock = threading.Lock()
 
     def record(self, entry: dict[str, object]) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO audit_mirror (ts, actor, action, target, detail, hash)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO audit_mirror"
+                " (ts, actor, action, target, detail, hash, ip)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     entry["ts"],
                     entry["actor"],
@@ -49,6 +71,7 @@ class AuditMirror:
                     entry["target"],
                     entry["detail"],
                     entry["hash"],
+                    entry.get("ip", ""),
                 ),
             )
             self._conn.commit()
@@ -81,7 +104,12 @@ class AuditLog:
                             self._last_hash = str(parsed["anchor"])
 
     def record(
-        self, actor: str, action: str, target: str = "", detail: str = ""
+        self,
+        actor: str,
+        action: str,
+        target: str = "",
+        detail: str = "",
+        ip: str | None = None,
     ) -> None:
         with self._lock:
             entry = {
@@ -90,6 +118,7 @@ class AuditLog:
                 "action": action,
                 "target": target,
                 "detail": detail,
+                "ip": client_ip_context.get() if ip is None else ip,
                 "prev": self._last_hash,
             }
             digest = hashlib.sha256(

@@ -1796,6 +1796,9 @@ def test_audit_pagination_and_search(
     assert first["pages"] >= 2
     assert len(first["entries"]) == 15
     assert first["entries"][0]["action"] == "settings.timezone"
+    assert first["entries"][0]["ip"] == "127.0.0.1"
+    by_ip = admin.get("/api/audit", params={"q": "127.0.0.1"}).json()
+    assert by_ip["total"] >= 20
 
     second = admin.get("/api/audit", params={"page": 2}).json()
     assert second["page"] == 2

@@ -27,6 +27,7 @@ function pagePayload(page) {
     entries.push({
       time: "2026-12-08 00:00:00",
       actor: "admin@example.com",
+      ip: "192.0.2.10",
       action: `act-p${page}-${i}`,
       target: "alpha",
       detail: "",
@@ -66,6 +67,7 @@ const pageButtons = () =>
 await new Promise((r) => setTimeout(r, 800));
 checks.first_page_rows = rows().length === 15;
 checks.first_row = rows()[0].textContent.includes("act-p1-0");
+checks.first_row_ip = rows()[0].textContent.includes("192.0.2.10");
 checks.number_buttons = pageButtons().join(",") === "1,2,3";
 checks.prev_disabled_first = doc.getElementById("audit-prev").disabled === true;
 checks.next_enabled_first = doc.getElementById("audit-next").disabled === false;

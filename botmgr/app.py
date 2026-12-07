@@ -52,12 +52,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
 from botmgr import fileops, packages, procident, syspackages
 from botmgr.access import AccessConfig, AccessMiddleware
-from botmgr.audit import AuditLog, AuditMirror
+from botmgr.audit import AuditLog, AuditMirror, client_ip_context
 from botmgr.auth.deps import AuthBundle, build_auth, init_auth_db
 from botmgr.auth.models import User
 from botmgr.auth.routes import build_auth_router, setup_token_path
@@ -229,6 +230,28 @@ def assert_bot_routes_guarded(
                 raise RuntimeError(
                     f"bot route without ownership guard: {path}"
                 )
+
+
+class _ClientIpMiddleware:
+    """ASGI middleware publishing the connection's peer address to
+    the audit log's context, so entries written while serving a
+    request (HTTP or WebSocket) record where it came from. The peer
+    is the direct connection, never a forwarding header: the panel
+    is served directly, with no reverse proxy in between."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            client = scope.get("client")
+            token = client_ip_context.set(client[0] if client else "")
+            try:
+                await self._app(scope, receive, send)
+            finally:
+                client_ip_context.reset(token)
+        else:
+            await self._app(scope, receive, send)
 
 
 def create_app(config: AppConfig) -> FastAPI:
@@ -417,6 +440,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     app = FastAPI(title="BotEnclave", lifespan=lifespan)
     app.add_middleware(AccessMiddleware, config=config.access)
+    app.add_middleware(_ClientIpMiddleware)
 
     @app.middleware("http")
     async def csrf_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -1987,7 +2011,7 @@ def create_app(config: AppConfig) -> FastAPI:
             if needle:
                 haystack = " ".join(
                     str(entry.get(key, ""))
-                    for key in ("actor", "action", "target", "detail")
+                    for key in ("actor", "action", "target", "detail", "ip")
                 ).lower()
                 if needle not in haystack:
                     continue
