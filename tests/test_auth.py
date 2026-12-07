@@ -499,3 +499,23 @@ def test_lockout_accumulates_across_email_case_variants(
     locked = login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
     assert locked.status_code == 423  # type: ignore[attr-defined]
 
+
+def test_record_failure_counts_every_parallel_attempt(
+    app_and_service: tuple[FastAPI, AuthService],
+) -> None:
+    """Parallel failed attempts must each move the counter exactly
+    once: a read-modify-write increment can lose updates when
+    attempts interleave, letting a burst slip extra guesses under
+    the lockout threshold."""
+    app, service = app_and_service
+    client = make_client(app)
+    do_setup(client)
+
+    async def burst() -> None:
+        await asyncio.gather(
+            *[service.record_failure(ADMIN_EMAIL) for _ in range(6)]
+        )
+
+    asyncio.run(burst())
+    locked = login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    assert locked.status_code == 423  # type: ignore[attr-defined]

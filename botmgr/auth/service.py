@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pyotp
 from fastapi_users.password import PasswordHelper
 from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 
 from botmgr.auth.deps import AuthBundle, UserManager
 from botmgr.auth.models import AccessToken, User
@@ -188,11 +188,21 @@ class AuthService:
         """Count one failed authentication attempt (bad password, or a
         bad second factor after a good password) toward the lockout."""
         async with self._bundle.session_factory() as session:
+            # The increment is a single UPDATE statement, not a
+            # read-modify-write: parallel attempts each move the
+            # counter exactly once, so a burst cannot lose increments
+            # and slip extra guesses under the threshold.
+            await session.execute(
+                update(User)
+                .where(func.lower(User.email) == func.lower(email))
+                .values(
+                    failed_login_count=User.failed_login_count + 1
+                )
+            )
             db = self._user_db(session)
             user = await db.get_by_email(email)
             if user is None:
                 return
-            user.failed_login_count += 1
             if user.failed_login_count >= LOCKOUT_THRESHOLD:
                 user.locked_until = time.time() + LOCKOUT_SECONDS
                 # The lock consumes the accumulated failures: once it
