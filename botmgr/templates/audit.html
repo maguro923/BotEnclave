@@ -4,19 +4,95 @@
 <p class="muted">{% if user.is_superuser %}{{ t('audit.note_admin') }}{% else %}{{ t('audit.note_guest') }}{% endif %}
 {{ t('audit.note_tail') }}</p>
 <div class="card">
+  <form id="audit-search">
+    <p>
+      <label for="audit-q">{{ t('audit.keyword') }}</label>
+      <input type="text" id="audit-q" style="width: 40%;" spellcheck="false">
+      <label for="audit-from">{{ t('audit.from') }}</label>
+      <input type="datetime-local" id="audit-from">
+      <label for="audit-to">{{ t('audit.to') }}</label>
+      <input type="datetime-local" id="audit-to">
+      <button type="submit">{{ t('audit.search') }}</button>
+      <button type="button" id="audit-clear">{{ t('audit.clear') }}</button>
+    </p>
+  </form>
 <table>
   <thead><tr><th>{{ t('audit.time') }}</th><th>{{ t('audit.actor') }}</th><th>{{ t('audit.action') }}</th><th>{{ t('audit.target') }}</th><th>{{ t('audit.detail') }}</th></tr></thead>
-  <tbody>
-  {% for e in entries %}
-    <tr>
-      <td>{{ e.time }}</td>
-      <td>{{ e.actor }}</td>
-      <td>{{ e.action }}</td>
-      <td>{{ e.target }}</td>
-      <td>{{ e.detail }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
+  <tbody id="audit-rows"></tbody>
 </table>
+  <p>
+    <button type="button" id="audit-newer">{{ t('audit.newer') }}</button>
+    <span id="audit-page-info" class="muted"></span>
+    <button type="button" id="audit-older">{{ t('audit.older') }}</button>
+  </p>
 </div>
+<script>
+const auditState = { page: 1, pages: 1, q: '', from: '', to: '' };
+function auditCell(text) {
+  const td = document.createElement('td');
+  td.textContent = text == null ? '' : String(text);
+  return td;
+}
+async function loadAudit() {
+  const params = new URLSearchParams({ page: String(auditState.page) });
+  if (auditState.q) params.set('q', auditState.q);
+  if (auditState.from) params.set('from', auditState.from);
+  if (auditState.to) params.set('to', auditState.to);
+  const resp = await fetch('/api/audit?' + params.toString()).catch(() => null);
+  const tbody = document.getElementById('audit-rows');
+  tbody.replaceChildren();
+  if (!resp || !resp.ok) return;
+  const data = await resp.json();
+  auditState.page = data.page;
+  auditState.pages = data.pages;
+  if (!data.entries.length) {
+    const tr = document.createElement('tr');
+    const td = auditCell(window.t('audit.no_entries'));
+    td.colSpan = 5;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  for (const entry of data.entries) {
+    const tr = document.createElement('tr');
+    tr.appendChild(auditCell(entry.time));
+    tr.appendChild(auditCell(entry.actor));
+    tr.appendChild(auditCell(entry.action));
+    tr.appendChild(auditCell(entry.target));
+    tr.appendChild(auditCell(entry.detail));
+    tbody.appendChild(tr);
+  }
+  document.getElementById('audit-page-info').textContent =
+    window.t('audit.page_info')
+      .replace('{page}', String(data.page))
+      .replace('{pages}', String(data.pages))
+      .replace('{total}', String(data.total));
+  document.getElementById('audit-newer').disabled = data.page <= 1;
+  document.getElementById('audit-older').disabled = data.page >= data.pages;
+}
+document.getElementById('audit-search').addEventListener('submit', (e) => {
+  e.preventDefault();
+  auditState.q = document.getElementById('audit-q').value;
+  auditState.from = document.getElementById('audit-from').value;
+  auditState.to = document.getElementById('audit-to').value;
+  auditState.page = 1;
+  loadAudit();
+});
+document.getElementById('audit-clear').addEventListener('click', () => {
+  document.getElementById('audit-q').value = '';
+  document.getElementById('audit-from').value = '';
+  document.getElementById('audit-to').value = '';
+  auditState.q = '';
+  auditState.from = '';
+  auditState.to = '';
+  auditState.page = 1;
+  loadAudit();
+});
+document.getElementById('audit-newer').addEventListener('click', () => {
+  if (auditState.page > 1) { auditState.page -= 1; loadAudit(); }
+});
+document.getElementById('audit-older').addEventListener('click', () => {
+  if (auditState.page < auditState.pages) { auditState.page += 1; loadAudit(); }
+});
+loadAudit();
+</script>
 {% endblock %}

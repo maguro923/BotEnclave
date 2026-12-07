@@ -1113,13 +1113,13 @@ def test_log_masking_and_audit_visibility(
     # Audit: the guest sees entries for their own bots (bot.create was
     # recorded), the other guest sees none of them, the admin sees all
     # including logins.
-    audit_a = guest_a.get("/api/audit").json()
+    audit_a = guest_a.get("/api/audit").json()["entries"]
     assert any(
         e["action"] == "bot.create" and e["target"] == "alpha" for e in audit_a
     )
-    audit_b = guest_b.get("/api/audit").json()
+    audit_b = guest_b.get("/api/audit").json()["entries"]
     assert all(e["target"] != "alpha" for e in audit_b)
-    audit_admin = admin.get("/api/audit").json()
+    audit_admin = admin.get("/api/audit").json()["entries"]
     assert any(e["action"] == "login.success" for e in audit_admin)
     assert admin.get("/healthz").json() == {"status": "ok"}
 
@@ -1768,15 +1768,85 @@ def test_settings_timezone_and_audit_time_format(
     bad = admin.post("/api/settings", json={"timezone": "Nowhere/Special"})
     assert bad.status_code == 400
 
-    entries = admin.get("/api/audit").json()
+    entries = admin.get("/api/audit").json()["entries"]
     stamp = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
-    assert entries and stamp.match(entries[-1]["time"])
+    tz_entry = next(e for e in entries if e["action"] == "settings.timezone")
+    assert stamp.match(tz_entry["time"])
 
     info = admin.get("/api/time")
     assert info.status_code == 200, info.text
     assert info.json()["timezone"] == "Asia/Tokyo"
     assert stamp.match(info.json()["time"])
     assert "ntp" in info.json()
+
+
+def test_audit_pagination_and_search(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    zones = ["Asia/Tokyo", "UTC"]
+    for i in range(20):
+        resp = admin.post("/api/settings", json={"timezone": zones[i % 2]})
+        assert resp.status_code == 200, resp.text
+
+    first = admin.get("/api/audit").json()
+    assert first["total"] >= 20
+    assert first["page"] == 1
+    assert first["pages"] >= 2
+    assert len(first["entries"]) == 15
+    assert first["entries"][0]["action"] == "settings.timezone"
+
+    second = admin.get("/api/audit", params={"page": 2}).json()
+    assert second["page"] == 2
+    assert len(second["entries"]) == first["total"] - 15
+
+    found = admin.get("/api/audit", params={"q": "settings.timezone"}).json()
+    assert found["total"] >= 20
+    assert all(
+        e["action"] == "settings.timezone" for e in found["entries"]
+    )
+    none = admin.get("/api/audit", params={"q": "no-such-thing-xyz"}).json()
+    assert none["total"] == 0
+    assert none["entries"] == []
+
+    future = admin.get("/api/audit", params={"from": "2999-01-01T00:00"}).json()
+    assert future["total"] == 0
+    past = admin.get("/api/audit", params={"to": "2000-01-01T00:00"}).json()
+    assert past["total"] == 0
+    bad = admin.get("/api/audit", params={"from": "not-a-time"})
+    assert bad.status_code == 400
+
+
+def test_ntp_server_setting_and_manual_sync(
+    env: tuple[TestClient, FakeHelper, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import botmgr.app as app_module
+
+    client, fake, root = env
+    admin = setup_admin(client, root)
+    saved = admin.post(
+        "/api/settings", json={"ntp_server": "ntp.example.com"}
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["ntp_server"] == "ntp.example.com"
+    bad = admin.post("/api/settings", json={"ntp_server": "bad host!"})
+    assert bad.status_code == 400
+
+    monkeypatch.setattr(
+        app_module, "sntp_server_time", lambda host: 1799999999.0
+    )
+    synced = admin.post("/api/settings/ntp-sync")
+    assert synced.status_code == 200, synced.text
+    assert fake.time_sets == [1799999999.0]
+    entries = admin.get("/api/audit").json()["entries"]
+    assert any(e["action"] == "settings.ntp_sync" for e in entries)
+
+    monkeypatch.setattr(app_module, "sntp_server_time", lambda host: None)
+    failed = admin.post("/api/settings/ntp-sync")
+    assert failed.status_code == 502
+    assert fake.time_sets == [1799999999.0]
 
 
 def test_temp_password_refused_for_admin_accounts(

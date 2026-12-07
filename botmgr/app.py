@@ -30,6 +30,7 @@ import time
 import zoneinfo
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -1948,20 +1949,67 @@ def create_app(config: AppConfig) -> FastAPI:
         return JSONResponse({"status": "accepted"}, status_code=202)
 
     # -- audit viewing (admin: all; guests: their own bots only, PLAN 3.6) -------
+    def _audit_filter_time(raw: str) -> float | None:
+        """Parse a ``from``/``to`` filter value (ISO local time in the
+        configured zone) into an epoch; empty means unbounded."""
+        raw = raw.strip()
+        if not raw:
+            return None
+        tz = configured_tz(store.get_setting("timezone"))
+        for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(raw, fmt)
+            except ValueError:
+                continue
+            return parsed.replace(tzinfo=tz).timestamp()
+        raise HTTPException(status_code=400, detail="invalid time filter")
+
     @app.get("/api/audit")
     async def audit_list(
-        limit: int = 200, user: User = Depends(current_user)  # type: ignore[arg-type]
-    ) -> list[dict[str, object]]:
+        page: int = 1,
+        q: str = "",
+        from_: str = Query(default="", alias="from"),
+        to: str = "",
+        user: User = Depends(current_user),  # type: ignore[arg-type]
+    ) -> dict[str, object]:
         entries = visible_audit(user)
-        return entries[-max(1, min(limit, 1000)) :][::-1]
+        start = _audit_filter_time(from_)
+        end = _audit_filter_time(to)
+        needle = q.strip().lower()
+        filtered: list[dict[str, object]] = []
+        for entry in entries:
+            ts_raw = entry.get("ts")
+            ts = float(ts_raw) if isinstance(ts_raw, int | float) else 0.0
+            if start is not None and ts < start:
+                continue
+            if end is not None and ts > end:
+                continue
+            if needle:
+                haystack = " ".join(
+                    str(entry.get(key, ""))
+                    for key in ("actor", "action", "target", "detail")
+                ).lower()
+                if needle not in haystack:
+                    continue
+            filtered.append(entry)
+        filtered.reverse()
+        total = len(filtered)
+        pages = max(1, (total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE)
+        page = min(max(1, page), pages)
+        offset = (page - 1) * AUDIT_PAGE_SIZE
+        return {
+            "entries": filtered[offset : offset + AUDIT_PAGE_SIZE],
+            "total": total,
+            "page": page,
+            "pages": pages,
+        }
 
     @app.get("/audit", response_class=HTMLResponse)
     async def audit_page(
         request: Request, user: User = Depends(current_user)  # type: ignore[arg-type]
     ) -> HTMLResponse:
-        entries = visible_audit(user)[-200:][::-1]
         return templates.TemplateResponse(
-            request, "audit.html", page_context({"user": user, "entries": entries})
+            request, "audit.html", page_context({"user": user})
         )
 
     @app.get("/deploys", response_class=HTMLResponse)
