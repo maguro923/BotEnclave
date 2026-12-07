@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Migrate release storage to manifests + content-addressed blobs.
 
 Releases written by older versions are full copies of the bot's
