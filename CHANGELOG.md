@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: the login-failure counter behind the account lockout is
+  now incremented with a single atomic UPDATE statement. Parallel
+  failed attempts previously used a read-modify-write that could
+  lose increments, letting a burst slip extra guesses under the
+  lockout threshold.
 - Changed: the settings timezone field is now a pulldown listing
   every IANA zone with its current GMT offset (for example
   "Asia/Tokyo (GMT+9)").
