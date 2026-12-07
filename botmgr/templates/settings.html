@@ -12,11 +12,14 @@
     </p>
     <p>
       <label for="timezone">{{ t('settings.timezone') }}</label><br>
-      <input type="text" id="timezone" list="tz-list" value="{{ timezone }}" style="width: 60%;" spellcheck="false">
-      <datalist id="tz-list">
-        {% for zone in timezones %}<option value="{{ zone }}">{% endfor %}
-      </datalist>
+      <select id="timezone" style="width: 60%;">
+        {% for name, label in timezones %}<option value="{{ name }}" {% if name == timezone %}selected{% endif %}>{{ name }} ({{ label }})</option>{% endfor %}
+      </select>
       <br><span class="muted">{{ t('settings.timezone_note') }}</span>
+    </p>
+    <p>
+      <label for="ntp-server">{{ t('settings.ntp_server') }}</label><br>
+      <input type="text" id="ntp-server" value="{{ ntp_server }}" style="width: 60%;" spellcheck="false">
     </p>
     <p>
       {{ t('settings.appearance') }}<br>
@@ -32,6 +35,10 @@
   <p>{{ t('settings.server_time') }} <span id="server-clock">—</span>
      (<span id="server-tz">{{ timezone }}</span>)</p>
   <p class="muted">{{ t('settings.ntp') }} <span id="ntp-status">—</span></p>
+  <p>
+    <button type="button" id="ntp-sync">{{ t('settings.ntp_sync') }}</button>
+    <span id="ntp-sync-result"></span>
+  </p>
 </div>
 <div class="card">
   <h2>{{ t('settings.runtime') }}</h2>
@@ -51,6 +58,7 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
     body: JSON.stringify({
       language: document.getElementById('language').value,
       timezone: document.getElementById('timezone').value,
+      ntp_server: document.getElementById('ntp-server').value,
     }),
   });
   const result = document.getElementById('settings-result');
@@ -73,11 +81,22 @@ async function pollClock() {
   if (ntp.synchronized === true) text = window.t('settings.ntp_synced');
   else if (ntp.synchronized === false) text = window.t('settings.ntp_unsynced');
   else text = window.t('settings.ntp_unknown');
-  if (typeof ntp.offset_ms === 'number') {
-    text += ' · ' + window.t('settings.ntp_offset').replace('{ms}', Math.abs(ntp.offset_ms).toFixed(1));
-  }
   document.getElementById('ntp-status').textContent = text;
 }
+document.getElementById('ntp-sync').addEventListener('click', async () => {
+  const btn = document.getElementById('ntp-sync');
+  const result = document.getElementById('ntp-sync-result');
+  btn.disabled = true;
+  const resp = await apiFetch('/api/settings/ntp-sync', { method: 'POST' }).catch(() => null);
+  btn.disabled = false;
+  if (!resp || !resp.ok) {
+    const data = resp ? await resp.json().catch(() => ({})) : {};
+    result.textContent = window.t('common.failed') + ': ' + (data.detail || (resp ? resp.status : 'network'));
+    return;
+  }
+  result.textContent = window.t('settings.ntp_sync_done');
+  pollClock();
+});
 pollClock();
 setInterval(pollClock, 1000);
 </script>

@@ -128,6 +128,7 @@ class Executor(Protocol):
     def store_credential(self, bot: str, text: str) -> None: ...
     def remove_credential_key(self, bot: str, key: str) -> list[str]: ...
     def rotate_tls(self) -> str: ...
+    def set_system_time(self, epoch: float) -> None: ...
     def start_bot(self, bot: str, launch: dict[str, object]) -> ProcessIdentity: ...
     def stop_bot(self, bot: str, identity: ProcessIdentity, grace: float) -> int: ...
     def bot_status(
@@ -203,6 +204,17 @@ class Helper:
         if op == "rotate_tls":
             _reject_unknown_keys(request, {"op"})
             return {"fingerprint": self.executor.rotate_tls()}
+        if op == "set_system_time":
+            _reject_unknown_keys(request, {"op", "epoch"})
+            epoch = request.get("epoch")
+            if isinstance(epoch, bool) or not isinstance(epoch, int | float):
+                raise RequestError("bad_request", "epoch must be a number")
+            # 2024-01-01 .. 2100-01-01: a sanity window, not a clock —
+            # anything outside it is a bug or an attack, never a sync.
+            if not 1704067200.0 <= float(epoch) <= 4102444800.0:
+                raise RequestError("bad_request", "epoch out of range")
+            self.executor.set_system_time(float(epoch))
+            return {"set": True}
         if op == "create_user":
             _reject_unknown_keys(request, {"op", "bot"})
             bot = validate_bot_name(request.get("bot"))
@@ -1162,6 +1174,13 @@ class SystemExecutor:
             return int(text)
         except ValueError:
             return None
+
+    def set_system_time(self, epoch: float) -> None:
+        """Set the host clock (root only). The value comes from an
+        SNTP answer the manager obtained; the range was validated
+        at dispatch. Nothing else about time (timezone, NTP daemons)
+        is touched."""
+        time.clock_settime(time.CLOCK_REALTIME, epoch)
 
     def rotate_tls(self) -> str:
         """Renew the manager's TLS pair and re-seal the new private

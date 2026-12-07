@@ -1,11 +1,12 @@
 """Display-time handling: one configured timezone for the whole panel.
 
 The panel's clock is the system clock. On the supported systemd
-layout that clock is disciplined by systemd-timesyncd (NTP), so the
-app never adjusts time itself — it only *reports* the sync state and
-the measured NTP offset, and formats every displayed timestamp in
-the configured zone (default: the system zone) as
-``YYYY-MM-DD HH:MM:SS``.
+layout that clock is disciplined by systemd-timesyncd (NTP); the
+panel reports the sync state, and an administrator can also set the
+clock directly from an SNTP answer (through the privileged helper)
+with the sync button on the settings page. Every displayed
+timestamp is formatted in the configured zone (default: the system
+zone) as ``YYYY-MM-DD HH:MM:SS``.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 FORMAT = "%Y-%m-%d %H:%M:%S"
 _NTP_EPOCH_DELTA = 2208988800  # seconds between 1900 and 1970
 
-_offset_cache: tuple[float, float | None] | None = None
+DEFAULT_NTP_SERVER = "pool.ntp.org"
 
 
 def system_timezone_name() -> str | None:
@@ -66,6 +67,23 @@ def format_ts(epoch: float, tz: tzinfo) -> str:
     return datetime.fromtimestamp(epoch, tz).strftime(FORMAT)
 
 
+def gmt_offset_label(name: str, *, at: datetime | None = None) -> str:
+    """The zone's current UTC offset as ``GMT+9`` / ``GMT-5`` /
+    ``GMT+5:30``, for labelling timezone choices."""
+    tz = ZoneInfo(name)
+    moment = at.astimezone(tz) if at is not None else datetime.now(tz)
+    offset = moment.utcoffset()
+    if offset is None:
+        return "GMT"
+    total = int(offset.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hours, remainder = divmod(abs(total), 3600)
+    minutes = remainder // 60
+    if minutes:
+        return f"GMT{sign}{hours}:{minutes:02d}"
+    return f"GMT{sign}{hours}"
+
+
 def _timesyncd_synchronized() -> bool | None:
     try:
         proc = subprocess.run(
@@ -85,8 +103,9 @@ def _timesyncd_synchronized() -> bool | None:
     return None
 
 
-def _sntp_offset_ms(host: str = "pool.ntp.org") -> float | None:
-    """One-shot SNTP query: our clock's offset from the server, in ms."""
+def _sntp_exchange(host: str) -> tuple[float, float] | None:
+    """One SNTP query: (the server's epoch when the answer arrived,
+    our clock's offset from the server in ms), or None."""
     packet = b"\x1b" + b"\x00" * 47
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -102,20 +121,18 @@ def _sntp_offset_ms(host: str = "pool.ntp.org") -> float | None:
     seconds, fraction = struct.unpack("!II", data[40:48])
     server = float(seconds) - _NTP_EPOCH_DELTA + float(fraction) / 2**32
     midpoint = (sent + received) / 2
-    return (server - midpoint) * 1000.0
+    return server + (received - sent) / 2, (server - midpoint) * 1000.0
+
+
+def sntp_server_time(host: str) -> float | None:
+    """The epoch *host* reports, adjusted for the round trip — the
+    value a manual clock sync sets the system clock to."""
+    result = _sntp_exchange(host)
+    return None if result is None else result[0]
 
 
 def ntp_status() -> dict[str, object]:
-    """Best-effort clock health: timesyncd state + cached SNTP offset.
-
-    The offset probe runs at most once an hour; everything here is
-    informational and never raises.
-    """
-    global _offset_cache
-    now = time.time()
-    if _offset_cache is None or now - _offset_cache[0] > 3600:
-        _offset_cache = (now, _sntp_offset_ms())
-    return {
-        "synchronized": _timesyncd_synchronized(),
-        "offset_ms": _offset_cache[1],
-    }
+    """Best-effort clock health: the timesyncd state only. The
+    measured offset is deliberately not reported (the settings page
+    shows state, not drift)."""
+    return {"synchronized": _timesyncd_synchronized()}

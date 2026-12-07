@@ -146,6 +146,10 @@ class HelperClient:
         result = self._call({"op": "rotate_tls"})
         return str(result["fingerprint"])
 
+    def set_system_time(self, epoch: float) -> None:
+        """Set the host clock to an SNTP-derived epoch (root helper)."""
+        self._call({"op": "set_system_time", "epoch": epoch})
+
     def ensure_shell(self, bot: str) -> None:
         self._call({"op": "ensure_shell", "bot": bot})
 

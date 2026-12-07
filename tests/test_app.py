@@ -42,6 +42,7 @@ class FakeHelper:
         self.sent: list[tuple[str, str, bool]] = []
         self.launches: dict[str, dict[str, Any]] = {}
         self.fail_ops: set[str] = set()
+        self.time_sets: list[float] = []
         self._pid = 10000
 
     def _bot_root(self, bot: str) -> Path:
@@ -53,7 +54,10 @@ class FakeHelper:
             raise RuntimeError(f"{op} failed (test)")
         bot = request.get("bot")
         result: dict[str, Any] = {}
-        if op == "create_user":
+        if op == "set_system_time":
+            self.time_sets.append(float(request["epoch"]))
+            result = {"set": True}
+        elif op == "create_user":
             self.users.add(bot)
             (self._bot_root(bot) / "logs").mkdir(parents=True, exist_ok=True)
             result = {"user": f"bm-{bot}"}

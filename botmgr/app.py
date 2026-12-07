@@ -16,9 +16,11 @@ import asyncio
 import contextlib
 import fcntl
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets as stdlib_secrets
 import shlex
 import shutil
@@ -92,16 +94,37 @@ from botmgr.state import RESTART_POLICIES, BotState, InvalidTransition
 from botmgr.store import StateStore, StoredBot
 from botmgr.supervisor import BusyError, NoCommandError, SecretPendingError, Supervisor
 from botmgr.timeutil import (
+    DEFAULT_NTP_SERVER,
     configured_tz,
     configured_tz_name,
     format_ts,
+    gmt_offset_label,
     ntp_status,
+    sntp_server_time,
 )
 from botmgr.watchdog import Watchdog
 from botmgr.webhooks import WebhookSecrets
 
 CSRF_COOKIE = "botenclave_csrf"
 CSRF_HEADER = "x-csrf-token"
+
+AUDIT_PAGE_SIZE = 15
+
+_NTP_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)"
+    r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+
+
+def _valid_ntp_server(value: str) -> bool:
+    """An NTP server is an IP address or a plain hostname — nothing
+    that could smuggle options or whitespace into a query."""
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return _NTP_HOST_RE.match(value) is not None
 AUTH_COOKIE = "botenclave_auth"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_FILES = 2000
@@ -591,7 +614,11 @@ def create_app(config: AppConfig) -> FastAPI:
             page_context({
                 "user": admin,
                 "timezone": configured_tz_name(store.get_setting("timezone")),
-                "timezones": sorted(zoneinfo.available_timezones()),
+                "timezones": [
+                    (name, gmt_offset_label(name))
+                    for name in sorted(zoneinfo.available_timezones())
+                ],
+                "ntp_server": store.get_setting("ntp_server") or DEFAULT_NTP_SERVER,
                 "bot_runtime": config.bot_runtime,
             }),
         )
@@ -602,7 +629,8 @@ def create_app(config: AppConfig) -> FastAPI:
     ) -> dict[str, str]:
         language = body.get("language")
         timezone = body.get("timezone")
-        if language is None and timezone is None:
+        ntp_server = body.get("ntp_server")
+        if language is None and timezone is None and ntp_server is None:
             raise HTTPException(
                 status_code=400, detail="nothing to update"
             )
@@ -623,9 +651,45 @@ def create_app(config: AppConfig) -> FastAPI:
                 ) from None
             store.set_setting("timezone", name)
             audit.record(admin.email, "settings.timezone", "", name)
+        if ntp_server is not None:
+            server = str(ntp_server).strip()
+            if not _valid_ntp_server(server):
+                raise HTTPException(
+                    status_code=400, detail="invalid NTP server"
+                )
+            store.set_setting("ntp_server", server)
+            audit.record(admin.email, "settings.ntp_server", "", server)
         return {
             "status": "ok",
             "language": store.get_setting("language") or "en",
+            "timezone": configured_tz_name(store.get_setting("timezone")),
+            "ntp_server": store.get_setting("ntp_server") or DEFAULT_NTP_SERVER,
+        }
+
+    @app.post("/api/settings/ntp-sync")
+    async def ntp_sync(
+        admin: User = Depends(bundle.current_admin),  # type: ignore[arg-type]
+    ) -> dict[str, object]:
+        host = store.get_setting("ntp_server") or DEFAULT_NTP_SERVER
+        server_time = await run_in_threadpool(sntp_server_time, host)
+        if server_time is None:
+            raise HTTPException(
+                status_code=502, detail="could not reach the NTP server"
+            )
+        offset_ms = (server_time - time.time()) * 1000.0
+        try:
+            await run_in_threadpool(client.set_system_time, server_time)
+        except HelperError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+        audit.record(
+            admin.email,
+            "settings.ntp_sync",
+            "",
+            f"server={host} offset_ms={offset_ms:.0f}",
+        )
+        return {
+            "status": "ok",
+            "time": fmt_ts(time.time()),
             "timezone": configured_tz_name(store.get_setting("timezone")),
         }
 

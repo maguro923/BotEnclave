@@ -29,6 +29,9 @@ class FakeExecutor:
         self.calls.append(("rotate_tls", ()))
         return "fp:123"
 
+    def set_system_time(self, epoch: float) -> None:
+        self.calls.append(("set_system_time", (epoch,)))
+
     def remove_credential_key(self, bot: str, key: str) -> list[str]:
         self.calls.append(("remove_credential_key", (bot, key)))
         return ["OTHER"]
@@ -929,3 +932,21 @@ def test_system_executor_shell_run_args_and_preview(tmp_path: Path) -> None:
     assert line == "bash install.sh --no-install"
     sent = [c for c in calls if "send-keys" in c]
     assert any("bash install.sh --no-install" in part for c in sent for part in c)
+
+
+def test_set_system_time_dispatch_and_validation(
+    helper: tuple[Helper, FakeExecutor],
+) -> None:
+    helper, fake = helper
+    ok = helper.handle({"op": "set_system_time", "epoch": 1799999999.0})
+    assert ok["ok"] is True
+    assert fake.calls[-1] == ("set_system_time", (1799999999.0,))
+
+    too_old = helper.handle({"op": "set_system_time", "epoch": 1000.0})
+    assert too_old["ok"] is False
+    not_a_number = helper.handle({"op": "set_system_time", "epoch": "soon"})
+    assert not_a_number["ok"] is False
+    extra = helper.handle(
+        {"op": "set_system_time", "epoch": 1799999999.0, "bot": "x"}
+    )
+    assert extra["ok"] is False
