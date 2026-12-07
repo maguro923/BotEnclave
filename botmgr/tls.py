@@ -435,7 +435,10 @@ def rotate_tls_material(root: Path) -> bool:
     """
     cert_path = root / CERT_FILENAME
     key_path = root / KEY_FILENAME
-    if not cert_path.exists() or not key_path.exists():
+    # Only the certificate gates rotation: renewal generates a fresh
+    # pair and never reads the old key. Requiring the key file would
+    # wedge sealed installs, whose root holds no plaintext key.
+    if not cert_path.exists():
         return False
     if not tls_needs_rotation(cert_path):
         return False

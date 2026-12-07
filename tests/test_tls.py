@@ -338,3 +338,21 @@ def test_ec_certificate_needs_rotation(tmp_path: Path) -> None:
     cert_path = tmp_path / "tls-cert.pem"
     cert_path.write_bytes(_build_cert_pem(ec_key))
     assert tls_needs_rotation(cert_path) is True
+
+
+def test_rotate_tls_material_without_key_file(tmp_path: Path) -> None:
+    """Sealed installs hold no plaintext key in the root; rotation
+    must still run when the certificate is due (here: an EC pair
+    converging on RSA)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    from botmgr.tls import _build_cert_pem, rotate_tls_material
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    (tmp_path / "tls-cert.pem").write_bytes(_build_cert_pem(ec_key))
+    assert rotate_tls_material(tmp_path) is True
+    key = serialization.load_pem_private_key(
+        (tmp_path / "tls-key.pem").read_bytes(), password=None
+    )
+    assert isinstance(key, rsa.RSAPrivateKey)
