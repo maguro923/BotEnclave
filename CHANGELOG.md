@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: CI lint failed on a fresh checkout. The release-storage
+  migration script carried a shebang while being stored without
+  the executable bit, tripping ruff rule EXE001. The shebang is
+  removed; the one-off script is run with python3.
 - Added: audit log entries now record the source IP address of
   the request that caused them. The audit page shows it in a new
   column and keyword search matches it. Entries written outside a
