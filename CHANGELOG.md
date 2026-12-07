@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Changed: the settings timezone field is now a pulldown listing
+  every IANA zone with its current GMT offset (for example
+  "Asia/Tokyo (GMT+9)").
+- Changed: the audit log page shows 15 entries per page, newest
+  first, with newer/older paging buttons, and can be searched by
+  keyword (actor, action, target, detail) and by time range. The
+  audit API now returns one page plus the total count.
+- Added: an NTP server setting and a "Sync now" button on the
+  settings page. Syncing queries the configured server over SNTP
+  and sets the host clock through the privileged helper
+  (set_system_time, range-validated); the measured clock offset is
+  no longer displayed.
+- Changed: self-signed TLS keys are now RSA-4096. Elliptic-curve
+  keys are no longer generated, and an existing EC pair is rotated
+  to RSA automatically at startup (sealed installs converge
+  through the usual helper rotation).
+
 - Added: a Server status page (administrators only) with live
   charts of host CPU, memory, disk I/O and network throughput.
   Metrics are sampled from /proc every 5 seconds into the existing
