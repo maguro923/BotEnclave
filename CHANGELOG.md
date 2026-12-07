@@ -6,7 +6,7 @@
   every IANA zone with its current GMT offset (for example
   "Asia/Tokyo (GMT+9)").
 - Changed: the audit log page shows 15 entries per page, newest
-  first, with newer/older paging buttons, and can be searched by
+  first, with prev/next and numbered page buttons, and can be searched by
   keyword (actor, action, target, detail) and by time range. The
   audit API now returns one page plus the total count.
 - Added: an NTP server setting and a "Sync now" button on the

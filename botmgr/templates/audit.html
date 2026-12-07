@@ -21,9 +21,10 @@
   <tbody id="audit-rows"></tbody>
 </table>
   <p>
-    <button type="button" id="audit-newer">{{ t('audit.newer') }}</button>
+    <button type="button" id="audit-prev">{{ t('audit.prev') }}</button>
+    <span id="audit-pages"></span>
+    <button type="button" id="audit-next">{{ t('audit.next') }}</button>
     <span id="audit-page-info" class="muted"></span>
-    <button type="button" id="audit-older">{{ t('audit.older') }}</button>
   </p>
 </div>
 <script>
@@ -66,8 +67,36 @@ async function loadAudit() {
       .replace('{page}', String(data.page))
       .replace('{pages}', String(data.pages))
       .replace('{total}', String(data.total));
-  document.getElementById('audit-newer').disabled = data.page <= 1;
-  document.getElementById('audit-older').disabled = data.page >= data.pages;
+  renderPager(data.page, data.pages);
+}
+function renderPager(page, pages) {
+  document.getElementById('audit-prev').disabled = page <= 1;
+  document.getElementById('audit-next').disabled = page >= pages;
+  const holder = document.getElementById('audit-pages');
+  holder.replaceChildren();
+  const wanted = new Set([1, pages]);
+  for (let n = page - 2; n <= page + 2; n++) {
+    if (n >= 1 && n <= pages) wanted.add(n);
+  }
+  let last = 0;
+  for (const n of [...wanted].sort((a, b) => a - b)) {
+    if (last && n - last > 1) {
+      const gap = document.createElement('span');
+      gap.textContent = ' … ';
+      holder.appendChild(gap);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = String(n);
+    btn.disabled = n === page;
+    btn.addEventListener('click', () => {
+      auditState.page = n;
+      loadAudit();
+    });
+    holder.appendChild(btn);
+    holder.append(' ');
+    last = n;
+  }
 }
 document.getElementById('audit-search').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -87,10 +116,10 @@ document.getElementById('audit-clear').addEventListener('click', () => {
   auditState.page = 1;
   loadAudit();
 });
-document.getElementById('audit-newer').addEventListener('click', () => {
+document.getElementById('audit-prev').addEventListener('click', () => {
   if (auditState.page > 1) { auditState.page -= 1; loadAudit(); }
 });
-document.getElementById('audit-older').addEventListener('click', () => {
+document.getElementById('audit-next').addEventListener('click', () => {
   if (auditState.page < auditState.pages) { auditState.page += 1; loadAudit(); }
 });
 loadAudit();
