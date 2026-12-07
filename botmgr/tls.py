@@ -19,10 +19,12 @@ also regenerates them immediately. Pairs created before this policy
 (their validity span is far longer than 31 days) are rotated once
 at startup, so existing installs converge on monthly renewal.
 
-Keys are RSA-4096. Elliptic-curve keys are no longer generated;
-a pair whose key is not RSA is rotated at startup under the same
-convergence rule, so existing installs move to RSA without any
-operator action.
+Keys are RSA-3072 (the 128-bit security level; generating and
+handshaking with 4096-bit keys costs measurably more for no
+practical gain here). Elliptic-curve keys are no longer generated;
+a pair whose key is off-policy (not RSA, or a different RSA size)
+is rotated at startup under the same convergence rule, so existing
+installs move to the current policy without any operator action.
 
 The certificate is not a secret (mode 644); the key is mode 600 and
 never leaves the host. Browsers warn on first visit because the
@@ -58,7 +60,7 @@ CERT_FILENAME = "tls-cert.pem"
 KEY_FILENAME = "tls-key.pem"
 _VALIDITY_DAYS = 31  # short-lived, renewed monthly (see module docstring)
 _RENEW_WITHIN_DAYS = 7
-_RSA_BITS = 4096
+_RSA_BITS = 3072
 
 # Certificates are only ever built for RSA keys (generated here) or,
 # in sealed mode, for a delivered key of either supported type.
@@ -292,24 +294,29 @@ def _validity_span(cert_path: Path) -> datetime.timedelta | None:
     return cert.not_valid_after_utc - cert.not_valid_before_utc
 
 
-def _cert_key_is_rsa(cert_path: Path) -> bool:
+def _cert_key_matches_policy(cert_path: Path) -> bool:
+    """The certificate's key is RSA at the policy size. Any other
+    key (elliptic-curve, or an RSA size from an older policy) makes
+    the pair due for rotation, so installs converge on the current
+    policy without operator action."""
     try:
         cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
     except (OSError, ValueError):
         return False
-    return isinstance(cert.public_key(), rsa.RSAPublicKey)
+    public = cert.public_key()
+    return isinstance(public, rsa.RSAPublicKey) and public.key_size == _RSA_BITS
 
 
 def tls_needs_rotation(
     cert_path: Path, *, now: datetime.datetime | None = None
 ) -> bool:
     """True when the certificate is unreadable, expired, within the
-    renewal window, or not an RSA certificate (pre-policy pairs
-    converge on RSA at the next check)."""
+    renewal window, or its key is off-policy (pre-policy pairs
+    converge at the next check)."""
     not_after = cert_not_after(cert_path)
     if not_after is None:
         return True
-    if not _cert_key_is_rsa(cert_path):
+    if not _cert_key_matches_policy(cert_path):
         return True
     now = now or datetime.datetime.now(datetime.UTC)
     return not_after - now <= datetime.timedelta(days=_RENEW_WITHIN_DAYS)
@@ -371,7 +378,7 @@ def ensure_tls_material(root: Path) -> tuple[Path, Path]:
     legacy = span is not None and span > datetime.timedelta(
         days=_VALIDITY_DAYS + 9
     )
-    if not _cert_key_is_rsa(cert_path):
+    if not _cert_key_matches_policy(cert_path):
         legacy = True
     if legacy or tls_needs_rotation(cert_path):
         # Legacy pairs predate the short-lived policy (their span is

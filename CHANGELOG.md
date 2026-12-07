@@ -14,7 +14,7 @@
   and sets the host clock through the privileged helper
   (set_system_time, range-validated); the measured clock offset is
   no longer displayed.
-- Changed: self-signed TLS keys are now RSA-4096. Elliptic-curve
+- Changed: self-signed TLS keys are now RSA-3072. Elliptic-curve
   keys are no longer generated, and an existing EC pair is rotated
   to RSA automatically at startup (sealed installs converge
   through the usual helper rotation).

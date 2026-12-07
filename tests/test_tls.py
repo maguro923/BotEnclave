@@ -298,13 +298,13 @@ def _load_key(key_path: Path):  # type: ignore[no-untyped-def]
     )
 
 
-def test_generated_key_is_rsa_4096(tmp_path: Path) -> None:
+def test_generated_key_is_rsa_3072(tmp_path: Path) -> None:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     _cert_path, key_path = ensure_tls_material(tmp_path)
     key = _load_key(key_path)
     assert isinstance(key, rsa.RSAPrivateKey)
-    assert key.key_size == 4096
+    assert key.key_size == 3072
 
 
 def test_ec_pair_is_rotated_to_rsa(tmp_path: Path) -> None:
@@ -356,3 +356,14 @@ def test_rotate_tls_material_without_key_file(tmp_path: Path) -> None:
         (tmp_path / "tls-key.pem").read_bytes(), password=None
     )
     assert isinstance(key, rsa.RSAPrivateKey)
+
+
+def test_off_size_rsa_certificate_needs_rotation(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from botmgr.tls import _build_cert_pem, tls_needs_rotation
+
+    big = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+    cert_path = tmp_path / "tls-cert.pem"
+    cert_path.write_bytes(_build_cert_pem(big))
+    assert tls_needs_rotation(cert_path) is True
