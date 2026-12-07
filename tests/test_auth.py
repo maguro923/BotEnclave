@@ -481,3 +481,21 @@ def test_set_username_endpoint(
     assert bad.status_code == 400
     user = asyncio.run(service.get_by_username("the-admin"))
     assert user is not None
+
+
+def test_lockout_accumulates_across_email_case_variants(
+    app_and_service: tuple[FastAPI, AuthService],
+) -> None:
+    """Email lookup is case-insensitive, so failures submitted under
+    a differently-cased spelling of the address must still count
+    toward the same account's lockout — otherwise varying the case
+    would give an attacker unlimited guesses."""
+    app, _service = app_and_service
+    client = make_client(app)
+    do_setup(client)
+    for _ in range(5):
+        resp = login(client, ADMIN_EMAIL.upper(), "wrong-password")
+        assert resp.status_code == 400  # type: ignore[attr-defined]
+    locked = login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    assert locked.status_code == 423  # type: ignore[attr-defined]
+
