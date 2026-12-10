@@ -1333,13 +1333,17 @@ def test_pages_wire_complete_delete_and_live_state_badge(
     create_bot(admin, "alpha")
     # Delete is complete-only now: neither page may reference the
     # removed purge choice, and both ask for confirmation first.
+    # The guard names the delete-mode references specifically: the
+    # bare word also appears in unrelated audit-retention labels,
+    # which every page embeds through the i18n table.
+    purge_refs = ('"purge"', "mode=purge", "delete_purge", "purge_delete")
     dashboard = admin.get("/bots")
     assert dashboard.status_code == 200, dashboard.text
-    assert "purge" not in dashboard.text
+    assert all(ref not in dashboard.text for ref in purge_refs)
     assert "dash.delete_confirm" in dashboard.text
     detail = admin.get("/bots/alpha")
     assert detail.status_code == 200, detail.text
-    assert "purge" not in detail.text
+    assert all(ref not in detail.text for ref in purge_refs)
     assert "bot.delete_confirm" in detail.text
     # The editor closes when the operator navigates directories, and
     # has a close button in its header as well as below it.

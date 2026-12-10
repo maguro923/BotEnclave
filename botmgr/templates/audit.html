@@ -34,6 +34,46 @@ function auditCell(text) {
   td.textContent = text == null ? '' : String(text);
   return td;
 }
+function auditActor(entry) {
+  return entry.actor === 'system' ? window.t('audit.system_actor') : entry.actor;
+}
+function auditOutcome(action) {
+  if (/(\.|_)failed$/.test(action) || action === 'login.failure') {
+    return ['crashed', 'audit.outcome_failed'];
+  }
+  if (action === 'login.locked' || action === 'webhook.rejected') {
+    return ['backoff', 'audit.outcome_blocked'];
+  }
+  if (action === 'bot.autostart_skipped') return ['', 'audit.outcome_skipped'];
+  if (action === 'bot.start.secret_pending') return ['', 'audit.outcome_held'];
+  return null;
+}
+function auditActionCell(entry) {
+  const td = document.createElement('td');
+  const key = 'audit.action.' + entry.action;
+  const label = window.t(key);
+  const main = document.createElement('span');
+  main.textContent = label === key ? entry.action : label;
+  td.appendChild(main);
+  if (label !== key) {
+    const code = document.createElement('small');
+    code.className = 'muted';
+    code.textContent = ' ' + entry.action;
+    td.appendChild(code);
+  }
+  const outcome = auditOutcome(entry.action);
+  if (outcome) {
+    td.appendChild(document.createTextNode(' '));
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + outcome[0];
+    badge.textContent = window.t(outcome[1]);
+    td.appendChild(badge);
+  }
+  return td;
+}
+function auditDetail(entry) {
+  return entry.detail === 'totp' ? window.t('audit.detail_totp') : entry.detail;
+}
 async function loadAudit() {
   const params = new URLSearchParams({ page: String(auditState.page) });
   if (auditState.q) params.set('q', auditState.q);
@@ -56,11 +96,11 @@ async function loadAudit() {
   for (const entry of data.entries) {
     const tr = document.createElement('tr');
     tr.appendChild(auditCell(entry.time));
-    tr.appendChild(auditCell(entry.actor));
+    tr.appendChild(auditCell(auditActor(entry)));
     tr.appendChild(auditCell(entry.ip));
-    tr.appendChild(auditCell(entry.action));
+    tr.appendChild(auditActionCell(entry));
     tr.appendChild(auditCell(entry.target));
-    tr.appendChild(auditCell(entry.detail));
+    tr.appendChild(auditCell(auditDetail(entry)));
     tbody.appendChild(tr);
   }
   document.getElementById('audit-page-info').textContent =

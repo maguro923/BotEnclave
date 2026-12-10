@@ -41,3 +41,38 @@ def test_no_stale_data_folder_wording() -> None:
         if any(phrase in value for phrase in _STALE_PHRASES)
     ]
     assert not offenders, offenders
+
+
+def test_every_audit_action_has_a_label() -> None:
+    """The audit page shows a human-readable label per action code;
+    an unlabeled code falls back to the raw machine string, which
+    is what made the log hard to read. Scan the call sites so a new
+    action cannot ship without labels in both languages."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent / "botmgr"
+    codes: set[str] = set()
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (
+                func.attr
+                if isinstance(func, ast.Attribute)
+                else getattr(func, "id", "")
+            )
+            if name not in ("record", "audit"):
+                continue
+            if (
+                len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                codes.add(node.args[1].value)
+    assert codes, "no audit actions found"
+    for table in STRINGS.values():
+        missing = [c for c in sorted(codes) if f"audit.action.{c}" not in table]
+        assert not missing, missing

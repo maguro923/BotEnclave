@@ -28,9 +28,10 @@ function pagePayload(page) {
       time: "2026-12-08 00:00:00",
       actor: "admin@example.com",
       ip: "192.0.2.10",
-      action: `act-p${page}-${i}`,
+      action:
+        i === 0 ? "bot.start" : i === 1 ? "login.failure" : `act-p${page}-${i}`,
       target: "alpha",
-      detail: "",
+      detail: i === 1 ? "totp" : `marker-p${page}-${i}`,
     });
   }
   return { entries, total: 45, page, pages: 3 };
@@ -66,8 +67,15 @@ const pageButtons = () =>
 
 await new Promise((r) => setTimeout(r, 800));
 checks.first_page_rows = rows().length === 15;
-checks.first_row = rows()[0].textContent.includes("act-p1-0");
+checks.first_row = rows()[0].textContent.includes("marker-p1-0");
 checks.first_row_ip = rows()[0].textContent.includes("192.0.2.10");
+checks.first_row_label =
+  rows()[0].textContent.includes("Bot started") &&
+  rows()[0].textContent.includes("bot.start");
+checks.second_row_outcome =
+  rows()[1].textContent.includes("Login failed") &&
+  rows()[1].textContent.includes("Failed") &&
+  rows()[1].textContent.includes("second factor");
 checks.number_buttons = pageButtons().join(",") === "1,2,3";
 checks.prev_disabled_first = doc.getElementById("audit-prev").disabled === true;
 checks.next_enabled_first = doc.getElementById("audit-next").disabled === false;
@@ -76,14 +84,14 @@ checks.total_shown = doc.getElementById("audit-page-info").textContent.includes(
 doc.querySelectorAll("#audit-pages button")[2].click();
 await new Promise((r) => setTimeout(r, 800));
 checks.jump_fetched_page3 = fetches.some((u) => u.includes("page=3"));
-checks.third_page_rows = rows()[0].textContent.includes("act-p3-0");
+checks.third_page_rows = rows()[0].textContent.includes("marker-p3-0");
 checks.next_disabled_last = doc.getElementById("audit-next").disabled === true;
 checks.prev_enabled_last = doc.getElementById("audit-prev").disabled === false;
 
 doc.getElementById("audit-prev").click();
 await new Promise((r) => setTimeout(r, 800));
 checks.prev_fetched_page2 = fetches.some((u) => u.includes("page=2"));
-checks.second_page_rows = rows()[0].textContent.includes("act-p2-0");
+checks.second_page_rows = rows()[0].textContent.includes("marker-p2-0");
 
 doc.getElementById("audit-q").value = "deploy";
 doc.getElementById("audit-search").dispatchEvent(
