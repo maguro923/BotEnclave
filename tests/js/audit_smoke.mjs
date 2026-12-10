@@ -66,6 +66,13 @@ const pageButtons = () =>
   [...doc.querySelectorAll("#audit-pages button")].map((b) => b.textContent);
 
 await new Promise((r) => setTimeout(r, 800));
+checks.fixed_layout =
+  doc.querySelectorAll("#audit-table colgroup col").length === 6 &&
+  [...doc.querySelectorAll("style")].some(
+    (s) =>
+      s.textContent.includes("#audit-table") &&
+      s.textContent.includes("table-layout: fixed"),
+  );
 checks.first_page_rows = rows().length === 15;
 checks.first_row = rows()[0].textContent.includes("marker-p1-0");
 checks.first_row_ip = rows()[0].textContent.includes("192.0.2.10");

@@ -16,7 +16,16 @@
       <button type="button" id="audit-clear">{{ t('audit.clear') }}</button>
     </p>
   </form>
-<table>
+<style>
+  #audit-table { table-layout: fixed; }
+  #audit-table td { overflow-wrap: anywhere; vertical-align: top; }
+  #audit-table td:first-child { overflow-wrap: normal; }
+</style>
+<table id="audit-table">
+  <colgroup>
+    <col style="width: 15%"><col style="width: 17%"><col style="width: 11%">
+    <col style="width: 24%"><col style="width: 12%"><col style="width: 21%">
+  </colgroup>
   <thead><tr><th>{{ t('audit.time') }}</th><th>{{ t('audit.actor') }}</th><th>{{ t('audit.ip') }}</th><th>{{ t('audit.action') }}</th><th>{{ t('audit.target') }}</th><th>{{ t('audit.detail') }}</th></tr></thead>
   <tbody id="audit-rows"></tbody>
 </table>
