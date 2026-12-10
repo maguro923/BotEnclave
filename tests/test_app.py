@@ -991,6 +991,51 @@ def test_secret_pending_after_restart_when_artifact_missing(
         assert bots[0]["state"] == "secret-pending"
 
 
+def test_restart_adoption_is_not_audited_but_found_dead_is(
+    tmp_path: Path,
+) -> None:
+    def build(fake: FakeHelper) -> TestClient:
+        app = create_app(
+            AppConfig(
+                root=tmp_path,
+                secret="test-secret",
+                cookie_secure=False,
+                transport_override=fake,
+            )
+        )
+        return TestClient(app, client=("127.0.0.1", 50000))
+
+    fake = FakeHelper(tmp_path)
+    client1 = build(fake)
+    with client1:
+        admin1 = setup_admin(client1, tmp_path)
+        create_bot(admin1, "alpha")
+        assert admin1.post("/api/bots/alpha/start").status_code == 200
+
+    # Manager restarts while the bot process is still alive: it is
+    # adopted back under management. Adoption is the expected
+    # outcome of every restart, not an event worth an audit entry.
+    client2 = build(fake)
+    with client2:
+        admin2 = login(client2, *ADMIN)
+        bots = admin2.get("/api/bots").json()
+        assert bots[0]["state"] == "running"
+        actions = [
+            e["action"] for e in admin2.get("/api/audit").json()["entries"]
+        ]
+        assert "reconcile.adopted" not in actions
+
+    # Another restart, this time the process is gone. That is the
+    # anomaly, and it stays in the log.
+    client3 = build(FakeHelper(tmp_path))
+    with client3:
+        admin3 = login(client3, *ADMIN)
+        actions = [
+            e["action"] for e in admin3.get("/api/audit").json()["entries"]
+        ]
+        assert "reconcile.found_dead" in actions
+
+
 def test_webhook_signature_suite(
     env: tuple[TestClient, FakeHelper, Path],
 ) -> None:

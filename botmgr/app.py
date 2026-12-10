@@ -386,8 +386,6 @@ def create_app(config: AppConfig) -> FastAPI:
             if dropped:
                 audit.record("system", "audit.purge", "", f"dropped={dropped}")
         report = await run_in_threadpool(reconcile, supervisor, store, client, capture)
-        for bot in report.adopted_running:
-            audit.record("system", "reconcile.adopted", bot)
         for bot in report.found_dead:
             audit.record("system", "reconcile.found_dead", bot)
         for stored_bot in store.load_all():
