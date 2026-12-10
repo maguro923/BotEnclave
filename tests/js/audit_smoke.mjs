@@ -32,6 +32,8 @@ function pagePayload(page) {
         i === 0 ? "bot.start" : i === 1 ? "login.failure" : `act-p${page}-${i}`,
       target: "alpha",
       detail: i === 1 ? "totp" : `marker-p${page}-${i}`,
+      hash: `hash-p${page}-${i}`,
+      prev: "prevhash",
     });
   }
   return { entries, total: 45, page, pages: 3 };
@@ -71,8 +73,21 @@ checks.fixed_layout =
   [...doc.querySelectorAll("style")].some(
     (s) =>
       s.textContent.includes("#audit-table") &&
-      s.textContent.includes("table-layout: fixed"),
+      s.textContent.includes("table-layout: fixed") &&
+      s.textContent.includes("text-overflow: ellipsis"),
   );
+checks.cell_titles =
+  rows()[0].cells[0].title === rows()[0].cells[0].textContent &&
+  rows()[0].cells[3].title.includes("bot.start");
+rows()[0].click();
+checks.detail_modal_open =
+  doc.getElementById("audit-modal").hidden === false &&
+  doc
+    .getElementById("audit-detail-rows")
+    .textContent.includes("marker-p1-0") &&
+  doc.getElementById("audit-detail-rows").textContent.includes("hash-p1-0");
+doc.getElementById("audit-modal-close").click();
+checks.detail_modal_closed = doc.getElementById("audit-modal").hidden === true;
 checks.first_page_rows = rows().length === 15;
 checks.first_row = rows()[0].textContent.includes("marker-p1-0");
 checks.first_row_ip = rows()[0].textContent.includes("192.0.2.10");

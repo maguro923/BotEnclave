@@ -18,8 +18,12 @@
   </form>
 <style>
   #audit-table { table-layout: fixed; }
-  #audit-table td { overflow-wrap: anywhere; vertical-align: top; }
-  #audit-table td:first-child { overflow-wrap: normal; }
+  #audit-table th, #audit-table td {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #audit-table tbody tr { cursor: pointer; }
+  #audit-detail-rows th { white-space: nowrap; vertical-align: top; }
+  #audit-detail-rows td { overflow-wrap: anywhere; }
 </style>
 <table id="audit-table">
   <colgroup>
@@ -36,12 +40,49 @@
     <span id="audit-page-info" class="muted"></span>
   </p>
 </div>
+<div id="audit-modal" hidden style="position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50;">
+  <div class="card" style="max-width: 640px; margin: 8vh auto; max-height: 84vh; overflow: auto;">
+    <h2 style="margin-top: 0;">{{ t('audit.detail_title') }}</h2>
+    <table>
+      <tbody id="audit-detail-rows"></tbody>
+    </table>
+    <p style="text-align: right;"><button type="button" id="audit-modal-close">{{ t('common.ok') }}</button></p>
+  </div>
+</div>
 <script>
 const auditState = { page: 1, pages: 1, q: '', from: '', to: '' };
 function auditCell(text) {
   const td = document.createElement('td');
   td.textContent = text == null ? '' : String(text);
+  if (td.textContent) td.title = td.textContent;
   return td;
+}
+function auditDetailRow(label, value) {
+  const tr = document.createElement('tr');
+  const th = document.createElement('th');
+  th.textContent = label;
+  const td = document.createElement('td');
+  td.textContent = value == null ? '' : String(value);
+  tr.appendChild(th);
+  tr.appendChild(td);
+  return tr;
+}
+function showAuditDetail(entry) {
+  const body = document.getElementById('audit-detail-rows');
+  body.textContent = '';
+  const key = 'audit.action.' + entry.action;
+  const label = window.t(key);
+  const actionText =
+    label === key ? entry.action : label + ' (' + entry.action + ')';
+  body.appendChild(auditDetailRow(window.t('audit.time'), entry.time));
+  body.appendChild(auditDetailRow(window.t('audit.actor'), auditActor(entry)));
+  body.appendChild(auditDetailRow(window.t('audit.ip'), entry.ip));
+  body.appendChild(auditDetailRow(window.t('audit.action'), actionText));
+  body.appendChild(auditDetailRow(window.t('audit.target'), entry.target));
+  body.appendChild(auditDetailRow(window.t('audit.detail'), auditDetail(entry)));
+  body.appendChild(auditDetailRow(window.t('audit.hash'), entry.hash));
+  body.appendChild(auditDetailRow(window.t('audit.prev_hash'), entry.prev));
+  document.getElementById('audit-modal').hidden = false;
 }
 function auditActor(entry) {
   return entry.actor === 'system' ? window.t('audit.system_actor') : entry.actor;
@@ -58,6 +99,9 @@ function auditActionCell(entry) {
     code.className = 'muted';
     code.textContent = ' ' + entry.action;
     td.appendChild(code);
+    td.title = label + ' (' + entry.action + ')';
+  } else {
+    td.title = entry.action;
   }
   return td;
 }
@@ -85,6 +129,7 @@ async function loadAudit() {
   }
   for (const entry of data.entries) {
     const tr = document.createElement('tr');
+    tr.addEventListener('click', () => showAuditDetail(entry));
     tr.appendChild(auditCell(entry.time));
     tr.appendChild(auditCell(auditActor(entry)));
     tr.appendChild(auditCell(entry.ip));
@@ -129,6 +174,14 @@ function renderPager(page, pages) {
     last = n;
   }
 }
+document.getElementById('audit-modal-close').addEventListener('click', () => {
+  document.getElementById('audit-modal').hidden = true;
+});
+document.getElementById('audit-modal').addEventListener('click', (event) => {
+  if (event.target === document.getElementById('audit-modal')) {
+    document.getElementById('audit-modal').hidden = true;
+  }
+});
 document.getElementById('audit-search').addEventListener('submit', (e) => {
   e.preventDefault();
   auditState.q = document.getElementById('audit-q').value;
