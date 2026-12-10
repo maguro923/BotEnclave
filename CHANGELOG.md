@@ -4,9 +4,15 @@
 
 - Changed: the audit log page now renders each action as a
   readable label in the UI language (for example "Bot started"),
-  with the raw action code kept next to it, an outcome badge for
-  failures, blocks, skips and holds, and a "System" actor label
-  for system entries. Stored entries are unchanged.
+  with the raw action code kept next to it, and a "System" actor
+  label for system entries. Stored entries are unchanged.
+- Changed: a manager restart no longer writes an audit entry for
+  each bot it re-adopts; adoption is the expected outcome of a
+  restart. A recorded-running bot found dead is still recorded.
+- Fixed: searching the audit log for "failure" (or "failed") now
+  returns every failure entry; the action codes spell failure two
+  ways (login.failure vs *.failed) and only one spelling matched
+  before.
 - Fixed: CI lint failed on a fresh checkout. The release-storage
   migration script carried a shebang while being stored without
   the executable bit, tripping ruff rule EXE001. The shebang is
