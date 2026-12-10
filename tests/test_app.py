@@ -1870,6 +1870,26 @@ def test_audit_pagination_and_search(
     assert bad.status_code == 400
 
 
+def test_audit_search_failure_matches_all_failure_actions(
+    env: tuple[TestClient, FakeHelper, Path],
+) -> None:
+    client, _fake, root = env
+    admin = setup_admin(client, root)
+    audit = client.app.state.audit  # type: ignore[attr-defined]
+    audit.record("admin@example.com", "deploy.git.failed", "alpha", "boom")
+    audit.record("admin@example.com", "bot.autostart_failed", "alpha", "")
+    audit.record("admin@example.com", "login.failure", "admin@example.com", "")
+    audit.record("admin@example.com", "bot.start", "alpha", "")
+
+    # The failure actions spell it two ways (login.failure vs
+    # *.failed); both search words return the whole failure set.
+    expected = {"deploy.git.failed", "bot.autostart_failed", "login.failure"}
+    for word in ("failure", "failed"):
+        found = admin.get("/api/audit", params={"q": word}).json()
+        actions = {e["action"] for e in found["entries"]}
+        assert actions == expected, (word, actions)
+
+
 def test_ntp_server_setting_and_manual_sync(
     env: tuple[TestClient, FakeHelper, Path],
     monkeypatch: pytest.MonkeyPatch,

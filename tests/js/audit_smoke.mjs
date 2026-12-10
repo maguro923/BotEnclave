@@ -74,7 +74,7 @@ checks.first_row_label =
   rows()[0].textContent.includes("bot.start");
 checks.second_row_outcome =
   rows()[1].textContent.includes("Login failed") &&
-  rows()[1].textContent.includes("Failed") &&
+  !rows()[1].textContent.includes(" Failed") &&
   rows()[1].textContent.includes("second factor");
 checks.number_buttons = pageButtons().join(",") === "1,2,3";
 checks.prev_disabled_first = doc.getElementById("audit-prev").disabled === true;

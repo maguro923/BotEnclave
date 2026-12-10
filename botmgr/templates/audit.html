@@ -37,17 +37,6 @@ function auditCell(text) {
 function auditActor(entry) {
   return entry.actor === 'system' ? window.t('audit.system_actor') : entry.actor;
 }
-function auditOutcome(action) {
-  if (/(\.|_)failed$/.test(action) || action === 'login.failure') {
-    return ['crashed', 'audit.outcome_failed'];
-  }
-  if (action === 'login.locked' || action === 'webhook.rejected') {
-    return ['backoff', 'audit.outcome_blocked'];
-  }
-  if (action === 'bot.autostart_skipped') return ['', 'audit.outcome_skipped'];
-  if (action === 'bot.start.secret_pending') return ['', 'audit.outcome_held'];
-  return null;
-}
 function auditActionCell(entry) {
   const td = document.createElement('td');
   const key = 'audit.action.' + entry.action;
@@ -60,14 +49,6 @@ function auditActionCell(entry) {
     code.className = 'muted';
     code.textContent = ' ' + entry.action;
     td.appendChild(code);
-  }
-  const outcome = auditOutcome(entry.action);
-  if (outcome) {
-    td.appendChild(document.createTextNode(' '));
-    const badge = document.createElement('span');
-    badge.className = 'badge ' + outcome[0];
-    badge.textContent = window.t(outcome[1]);
-    td.appendChild(badge);
   }
   return td;
 }

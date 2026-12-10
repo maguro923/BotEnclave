@@ -112,6 +112,10 @@ CSRF_HEADER = "x-csrf-token"
 
 AUDIT_PAGE_SIZE = 15
 
+
+def _is_failure_action(action: str) -> bool:
+    return action == "login.failure" or action.endswith((".failed", "_failed"))
+
 _NTP_HOST_RE = re.compile(
     r"^(?=.{1,253}$)"
     r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -2011,7 +2015,13 @@ def create_app(config: AppConfig) -> FastAPI:
                     str(entry.get(key, ""))
                     for key in ("actor", "action", "target", "detail", "ip")
                 ).lower()
-                if needle not in haystack:
+                # "failure" and "failed" both mean the whole failure
+                # set: the action codes spell it both ways
+                # (login.failure vs deploy.git.failed).
+                failure_match = needle in ("failure", "failed") and (
+                    _is_failure_action(str(entry.get("action", "")))
+                )
+                if needle not in haystack and not failure_match:
                     continue
             filtered.append(entry)
         filtered.reverse()
