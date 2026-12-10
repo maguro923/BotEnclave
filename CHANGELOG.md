@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: the audit log table changed its column widths on every
+  page turn, shifting the pager and breaking the layout. The
+  columns are now fixed-width and long values wrap inside their
+  column.
 - Changed: the audit log page now renders each action as a
   readable label in the UI language (for example "Bot started"),
   with the raw action code kept next to it, and a "System" actor
