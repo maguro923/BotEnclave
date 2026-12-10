@@ -2,10 +2,13 @@
 
 ## Unreleased
 
-- Fixed: the audit log table changed its column widths on every
-  page turn, shifting the pager and breaking the layout. The
-  columns are now fixed-width and long values wrap inside their
-  column.
+- Fixed: the audit log table changed its column widths and row
+  heights on every page turn, shifting the pager and breaking the
+  layout. Columns are now fixed-width, every row is a single line
+  with long values ellipsized, and hovering a cell shows the full
+  value.
+- Added: clicking an audit log row opens a detail view with the
+  full entry, including its hash and previous hash.
 - Changed: the audit log page now renders each action as a
   readable label in the UI language (for example "Bot started"),
   with the raw action code kept next to it, and a "System" actor
