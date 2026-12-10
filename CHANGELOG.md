@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Removed: internal development documents (design notes, the
+  implementation plan, dated reviews and proposals) were removed
+  from the repository. Documentation is now the README, this
+  changelog, the contributing and security notes, and the guides
+  under docs/.
 - Fixed: the audit log table changed its column widths and row
   heights on every page turn, shifting the pager and breaking the
   layout. Columns are now fixed-width, every row is a single line
